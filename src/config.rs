@@ -4,7 +4,7 @@
 //! then `DFS_*` environment variables, then explicit command-line flags.
 //! Invalid configuration stops startup with the key name.
 //!
-//! The first endpoint list is §13.1's: seven paid endpoints ($0.15 unless
+//! The first endpoint list is §13.1's: eight paid endpoints ($0.15 unless
 //! noted) and the free `appendix/user_data`, which is never stored. Paid
 //! endpoints have a maximum cost; the proxy refuses to spend more than it
 //! on one call. Money parsing lives in [`crate::money`].

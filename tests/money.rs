@@ -88,9 +88,14 @@ fn parsing_10_000_finer_than_micro_values_rounds_up() {
 fn ledger_module_never_uses_f64() {
     // Plan §6.4: "a lint test that rejects f64 in ledger". Money is integer
     // micro-dollars; float in the ledger would break exact budgets.
-    let manifest = env!("CARGO_MANIFEST_DIR");
-    let source = std::fs::read_to_string(format!("{manifest}/src/ledger.rs"))
-        .expect("ledger source is readable");
+    //
+    // The source is embedded at compile time with include_str!, whose path is
+    // relative to this file. A runtime read through CARGO_MANIFEST_DIR would
+    // break in the /build/<repo> shared-target-dir model: cargo reuses a test
+    // binary compiled from another checkout of the same package (a
+    // `git archive` extraction, for instance) without noticing that the
+    // manifest directory moved, and the baked path then no longer exists.
+    let source = include_str!("../src/ledger.rs");
     assert!(
         !source.contains("f64"),
         "src/ledger.rs must not use f64; money is integer micro-dollars"
