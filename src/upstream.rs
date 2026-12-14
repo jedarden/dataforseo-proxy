@@ -1,0 +1,235 @@
+//! The only module that holds the credential or calls DataForSEO (plan §6.1).
+//!
+//! The credential is read once at startup from the files named by
+//! `DFS_LOGIN_FILE` and `DFS_PASSWORD_FILE` (plan §11). It lives only here,
+//! in a redacted wrapper, and never reaches a log, an error body or an
+//! argument list. Redirects are disabled and the upstream host is fixed, so
+//! the proxy cannot be turned into a relay (plan §11).
+
+use std::{fmt, path::Path, sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use zeroize::Zeroize;
+
+/// A credential value with a redacted `Debug` and a wiped buffer (plan §11).
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: String) -> Self {
+        Secret(value)
+    }
+
+    /// Only `upstream` calls this, to build the Basic auth header.
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Secret(**)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Debug)]
+pub struct Credential {
+    login: Secret,
+    password: Secret,
+}
+
+fn read_credential_file(path: &Path, what: &str) -> Result<String, UpstreamError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| UpstreamError::CredentialUnreadable(format!("{what}: {e}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| UpstreamError::CredentialUnreadable(format!("{what} is not UTF-8")))?
+        .trim_end_matches(['\n', '\r'])
+        .to_string();
+    if text.is_empty() {
+        return Err(UpstreamError::CredentialUnreadable(format!(
+            "{what} is empty"
+        )));
+    }
+    Ok(text)
+}
+
+impl Credential {
+    /// Read the credential from its two files. Values are trimmed of one
+    /// trailing newline; the contents are never logged.
+    pub fn from_files(login_path: &Path, password_path: &Path) -> Result<Self, UpstreamError> {
+        let login = read_credential_file(login_path, "DFS_LOGIN_FILE")?;
+        let password = read_credential_file(password_path, "DFS_PASSWORD_FILE")?;
+        Ok(Credential {
+            login: Secret::new(login),
+            password: Secret::new(password),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Upstream {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    sandbox_base: String,
+    client: reqwest::Client,
+    credential: Option<Credential>,
+}
+
+#[derive(Debug)]
+pub enum UpstreamError {
+    /// Credential files are missing or unreadable; the service still starts
+    /// and stored answers keep working (EC-09).
+    CredentialMissing,
+    CredentialUnreadable(String),
+    /// The call did not reach a usable reply; Phase 0 maps these onto
+    /// 502/504. Ledger effects (refund, `unknown`) belong to the ledger bead.
+    Connect(reqwest::Error),
+    Timeout(reqwest::Error),
+    Other(reqwest::Error),
+}
+
+impl fmt::Display for UpstreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpstreamError::CredentialMissing => write!(f, "credential is not available"),
+            UpstreamError::CredentialUnreadable(msg) => write!(f, "credential unreadable: {msg}"),
+            UpstreamError::Connect(e) => write!(f, "upstream connect failed: {e}"),
+            UpstreamError::Timeout(e) => write!(f, "upstream timed out: {e}"),
+            UpstreamError::Other(e) => write!(f, "upstream call failed: {e}"),
+        }
+    }
+}
+
+pub struct UpstreamReply {
+    pub http_status: u16,
+    pub body: Bytes,
+}
+
+impl Upstream {
+    /// `sandbox_base` is configuration so tests can point at a local fake;
+    /// production keeps the fixed sandbox host (plan §11).
+    pub fn new(sandbox_base: String, credential: Option<Credential>) -> reqwest::Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120)) // plan §8.2
+            .build()?;
+        Ok(Upstream {
+            inner: Arc::new(Inner {
+                sandbox_base,
+                client,
+                credential,
+            }),
+        })
+    }
+
+    pub fn has_credential(&self) -> bool {
+        self.inner.credential.is_some()
+    }
+
+    /// POST one call to the sandbox. The Basic password sent upstream is the
+    /// real API password, never the caller's; the caller's password field is
+    /// ignored by design (plan §14.1).
+    pub async fn call_sandbox(
+        &self,
+        path: &str,
+        body: Bytes,
+    ) -> Result<UpstreamReply, UpstreamError> {
+        let credential = match self.inner.credential.as_ref() {
+            Some(c) => c,
+            None => return Err(UpstreamError::CredentialMissing),
+        };
+        let url = format!("{}{}", self.inner.sandbox_base, path);
+        let response = self
+            .inner
+            .client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!(
+                    "Basic {}",
+                    basic_auth_value(credential.login.expose(), credential.password.expose())
+                ),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(classify)?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.map_err(classify)?;
+        Ok(UpstreamReply {
+            http_status: status,
+            body,
+        })
+    }
+}
+
+fn classify(e: reqwest::Error) -> UpstreamError {
+    if e.is_connect() {
+        UpstreamError::Connect(e)
+    } else if e.is_timeout() {
+        UpstreamError::Timeout(e)
+    } else {
+        UpstreamError::Other(e)
+    }
+}
+
+fn basic_auth_value(login: &str, password: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(format!("{login}:{password}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let secret = Secret::new("value-that-must-not-appear".to_string());
+        let rendered = format!("{secret:?}");
+        assert!(!rendered.contains("value"), "debug leaked: {rendered}");
+    }
+
+    #[test]
+    fn credential_debug_is_redacted() {
+        let credential = Credential {
+            login: Secret::new("login-value".to_string()),
+            password: Secret::new("password-value".to_string()),
+        };
+        let rendered = format!("{credential:?}");
+        assert!(!rendered.contains("login-value"));
+        assert!(!rendered.contains("password-value"));
+    }
+
+    #[test]
+    fn missing_files_are_reported_without_values() {
+        let err = Credential::from_files(
+            Path::new("/nonexistent-login"),
+            Path::new("/nonexistent-pass"),
+        )
+        .expect_err("missing files must fail");
+        let text = format!("{err}");
+        assert!(text.contains("DFS_LOGIN_FILE"));
+        assert!(!text.contains(":\n"), "error must not embed file contents");
+    }
+
+    #[test]
+    fn trailing_newline_is_trimmed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let login = dir.path().join("login");
+        let password = dir.path().join("password");
+        std::fs::write(&login, "user@example.invalid\n").expect("write login");
+        std::fs::write(&password, "pw-value\n").expect("write password");
+        let credential = Credential::from_files(&login, &password).expect("loads");
+        let rendered = format!("{credential:?}");
+        assert!(!rendered.contains("pw-value"));
+    }
+}

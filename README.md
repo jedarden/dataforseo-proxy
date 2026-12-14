@@ -11,7 +11,24 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 
 ## Status
 
-**Planned. There is no working code yet.** See [the plan](docs/plan/plan.md) for the design and phases.
+**Phase 0 walking skeleton is in.** One sandbox endpoint — `POST /sandbox/v3/serp/google/organic/live/advanced` — accepts a task, forwards it to DataForSEO's sandbox with the injected credential, stores the exact response body in SQLite, and replays the stored body when the same request comes again (`X-DFS-Cache: miss` then `hit`). Budgets, the ledger, reconciliation, backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
+
+### Try it
+
+You need DataForSEO credentials in two files, named by `DFS_LOGIN_FILE` and `DFS_PASSWORD_FILE`. The sandbox is free, so trying it costs nothing:
+
+```bash
+# On the maintainer's development host, dfs-dev-run supplies both files.
+dfs-dev-run bash scripts/smoke-sandbox.sh   # builds, starts, expects miss then hit
+
+dfs-dev-run target/debug/dataforseo-proxy serve --db ./local.db
+# in another shell, with the same credential files set:
+curl -u 'example-project:' -H 'Content-Type: application/json' \
+  --data '{"tasks":[{"keyword":"example keyword","location_code":2840,"language_code":"en","depth":10}]}' \
+  http://127.0.0.1:8080/sandbox/v3/serp/google/organic/live/advanced
+```
+
+The project name is the Basic username; any password is ignored. Every other path is refused (403 `endpoint_not_allowed`).
 
 ## Documentation
 

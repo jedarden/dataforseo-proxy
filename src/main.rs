@@ -1,0 +1,231 @@
+//! dataforseo-proxy — a self-hosted DataForSEO gateway (plan §1, §9 Phase 0).
+//!
+//! Phase 0 walking skeleton: one sandbox endpoint, credential injection,
+//! stored responses, replay on a repeated request. Budgets, ledger,
+//! reconciliation, backup and deployment are later phases.
+
+use dataforseo_proxy::{config, http, store, upstream};
+
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+
+use config::{ConfigError, Settings};
+
+const USAGE: &str = "\
+dataforseo-proxy
+
+USAGE:
+    dataforseo-proxy serve [--config FILE] [--db FILE] [--bind ADDR]
+    dataforseo-proxy check-config [--config FILE]
+
+Credential files are named by DFS_LOGIN_FILE and DFS_PASSWORD_FILE (plan §11).
+";
+
+/// Exit codes (plan §14.3): 0 success, 1 failure, 2 usage or configuration.
+#[derive(Debug)]
+enum RunError {
+    Usage(String),
+    Config(ConfigError),
+    Failed(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Usage(msg) => write!(f, "usage error: {msg}"),
+            RunError::Config(e) => write!(f, "configuration error: {e}"),
+            RunError::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if let RunError::Usage(_) = e {
+                eprint!("{USAGE}");
+            }
+            eprintln!("error: {e}");
+            e.exit_code()
+        }
+    }
+}
+
+impl RunError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            RunError::Usage(_) | RunError::Config(_) => ExitCode::from(2),
+            RunError::Failed(_) => ExitCode::from(1),
+        }
+    }
+}
+
+struct Flags {
+    config: Option<PathBuf>,
+    db: PathBuf,
+    bind: Option<String>,
+}
+
+fn parse_flags(args: &[String], subcommand: &str) -> Result<Flags, RunError> {
+    let default_db = std::env::var("DFS_DB_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("dataforseo-proxy.db"));
+    let mut flags = Flags {
+        config: None,
+        db: default_db,
+        bind: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let value = |i: &mut usize, name: &str| -> Result<String, RunError> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| RunError::Usage(format!("{subcommand}: {name} needs a value")))
+        };
+        match args[i].as_str() {
+            "--config" => flags.config = Some(PathBuf::from(value(&mut i, "--config")?)),
+            "--db" => flags.db = PathBuf::from(value(&mut i, "--db")?),
+            "--bind" => flags.bind = Some(value(&mut i, "--bind")?),
+            other => {
+                return Err(RunError::Usage(format!(
+                    "{subcommand}: unknown flag {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(flags)
+}
+
+fn load_settings(flags: &Flags) -> Result<Settings, RunError> {
+    let mut settings = match &flags.config {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                RunError::Config(ConfigError(format!("cannot read {}: {e}", path.display())))
+            })?;
+            Settings::from_toml(&text).map_err(RunError::Config)?
+        }
+        None => Settings::default(),
+    };
+    settings.apply_env_overrides(&config::RealEnv);
+    if let Some(bind) = &flags.bind {
+        settings.server.bind = bind.clone();
+    }
+    settings.validate().map_err(RunError::Config)?;
+    Ok(settings)
+}
+
+fn run(args: &[String]) -> Result<(), RunError> {
+    let (subcommand, rest): (&str, &[String]) = match args.split_first() {
+        Some((first, rest)) if first == "serve" || first == "check-config" => {
+            (first.as_str(), rest)
+        }
+        Some((other, _)) if other.starts_with('-') => ("serve", args), // flags imply serve
+        Some((other, _)) => {
+            return Err(RunError::Usage(format!(
+                "unknown command {other}; expected serve or check-config"
+            )));
+        }
+        None => ("serve", &[]),
+    };
+    let flags = parse_flags(rest, subcommand)?;
+    let settings = load_settings(&flags)?;
+
+    match subcommand {
+        "check-config" => {
+            println!("configuration is valid");
+            println!("server.bind = {}", settings.server.bind);
+            println!("reuse.default_days = {}", settings.reuse.default_days);
+            println!("upstream.sandbox_base = {}", settings.upstream.sandbox_base);
+            println!("endpoints ({}):", settings.endpoint_paths().len());
+            for path in settings.endpoint_paths() {
+                println!("  {path}");
+            }
+            // The credential is only checked for readability, never printed.
+            println!("DFS_LOGIN_FILE {}", env_file_state("DFS_LOGIN_FILE"));
+            println!("DFS_PASSWORD_FILE {}", env_file_state("DFS_PASSWORD_FILE"));
+            Ok(())
+        }
+        _ => serve(&flags, settings),
+    }
+}
+
+/// Readability of a credential file path from the environment, for
+/// `check-config`. Names only the state, never the path's contents.
+fn env_file_state(key: &str) -> &'static str {
+    match std::env::var(key) {
+        Err(_) => "is not set",
+        Ok(path) => {
+            if std::fs::metadata(path).is_ok() {
+                "is set"
+            } else {
+                "is set but unreadable"
+            }
+        }
+    }
+}
+
+fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| RunError::Failed(format!("cannot start tokio runtime: {e}")))?;
+
+    runtime.block_on(async move {
+        // The credential lives only in `upstream` memory (§8.3 invariant 4).
+        // The service starts without it and stored answers keep working
+        // (EC-09); calls needing upstream then return 503 credential_invalid.
+        let credential = match std::env::var("DFS_LOGIN_FILE")
+            .ok()
+            .zip(std::env::var("DFS_PASSWORD_FILE").ok())
+        {
+            Some((login_path, password_path)) => {
+                match upstream::Credential::from_files(
+                    std::path::Path::new(&login_path),
+                    std::path::Path::new(&password_path),
+                ) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: {e}; upstream calls will return 503 credential_invalid"
+                        );
+                        None
+                    }
+                }
+            }
+            None => {
+                eprintln!(
+                    "warning: DFS_LOGIN_FILE and DFS_PASSWORD_FILE are not set; \
+                     upstream calls will return 503 credential_invalid"
+                );
+                None
+            }
+        };
+
+        let upstream = upstream::Upstream::new(settings.upstream.sandbox_base.clone(), credential)
+            .map_err(|e| RunError::Failed(format!("cannot build upstream client: {e}")))?;
+        let store = store::Store::open(&flags.db, settings.reuse.default_days).map_err(|e| {
+            RunError::Failed(format!("cannot open database {}: {e}", flags.db.display()))
+        })?;
+
+        let state = http::AppState {
+            store,
+            upstream,
+            endpoints: Arc::new(settings.endpoint_paths()),
+        };
+        let listener = tokio::net::TcpListener::bind(&settings.server.bind)
+            .await
+            .map_err(|e| RunError::Failed(format!("cannot bind {}: {e}", settings.server.bind)))?;
+        eprintln!(
+            "listening on {}",
+            listener
+                .local_addr()
+                .map_err(|e| RunError::Failed(format!("cannot read bound address: {e}")))?
+        );
+        axum::serve(listener, http::router(state))
+            .await
+            .map_err(|e| RunError::Failed(format!("server stopped: {e}")))
+    })
+}
