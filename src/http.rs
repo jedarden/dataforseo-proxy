@@ -342,6 +342,16 @@ async fn paid_request_locked(
         );
     }
 
+    // EC-09: a missing or rejected credential refuses paid calls before any
+    // reservation and without trying upstream; hits were served above.
+    if !state.upstream.credential_ok() {
+        return proxy_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "credential_invalid",
+            "the API credential is missing or rejected; stored answers are still served",
+        );
+    }
+
     // Admission gate (§12): 10 upstream calls at once, then a 60 s queue,
     // then 503 busy. Waiting happens before the reservation, so a timed-out
     // queue never leaves a reserved row behind.

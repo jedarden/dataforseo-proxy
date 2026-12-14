@@ -7,7 +7,7 @@ Bead `dfsp-4aec5c4e` (plan §3, §6.2, §6.3, §7.1, §8.1 EC-03 to EC-06, §8.2
 `src/http.rs` registers every paid endpoint's live route (`POST /v3/<path>`) to `live_paid_call`, and that function is the only caller of `Upstream::call_live` — there is no code path to the live host that bypasses the ledger (plan §3). The flow under a per-key single-flight lock (§6.3) is: reusable-answer lookup → **reserve** → tag → call → **store + settle**.
 
 - **Reserve** (plan §6.3): one `BEGIN IMMEDIATE` transaction sums the month's counted spend twice — account-wide and for the project — and inserts the `reserved` row in the same transaction, so counted spend plus the new reservation cannot pass either budget when the reservation commits (§8.3 invariant 2). The month that owns the cost is the UTC calendar month of `created_at` (EC-06).
-- **Tag** (plan §6.2): the caller's `tag` is dropped and replaced with `dfs-proxy:<project>:<call_id>`; the call id is UUIDv7-shaped and stored on the ledger row. Provider history returns the tag, so the reconciliation bead can match a call whose response never arrived.
+- **Tag** (plan §6.2): the caller's `tag` is dropped and replaced with `dfs-proxy:<project>:<call_id>`; the call id is UUIDv7-shaped and stored on the ledger row. Provider history returns the tag, so [reconciliation](reconciliation.md) can match a call whose response never arrived.
 - **Store + settle** (plan §6.4): the response insert and the ledger settlement share one transaction on one mutexed connection. `Db` (in `src/store.rs`) is shared by `Store` and `Ledger` for exactly this purpose; `foreign_keys` is on because `responses.ledger_id` now points at a real table.
 
 ## Ledger states and counted spend
@@ -33,7 +33,7 @@ If the store-and-settle transaction fails (disk full), the caller still gets the
 
 ## Crash recovery and the single writer
 
-- **Startup conversion** (plan §8.2): `convert_leftover_reservations` turns every `reserved` row into `unknown` (still counted in full) with a note. Reconciliation replaces `unknown` with the provider's actual cost later.
+- **Startup conversion** (plan §8.2): `convert_leftover_reservations` turns every `reserved` row into `unknown` (still counted in full) with a note. [Reconciliation](reconciliation.md) replaces `unknown` with the provider's actual cost later.
 - **Exclusive lock** (plan §6.3): an advisory `flock` on `<database>.lock`, held for the process lifetime. The kernel releases it when the holder dies, so a crash never leaves a stale lock; a second process refuses to start with an explanatory error.
 - **Crash points**: `crash_point(name)` exits(70) without unwinding when `DFS_TEST_CRASH_POINT` names the point. Production never sets the variable. The three points (`after_reserve`, `after_response`, `mid_settle_tx`) are exactly the steps between reserve and settle; `tests/crash.rs` kills a real server at each and proves no amount disappears.
 

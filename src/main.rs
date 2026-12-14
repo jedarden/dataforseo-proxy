@@ -4,7 +4,7 @@
 //! stored responses, replay on a repeated request. Budgets, ledger,
 //! reconciliation, backup and deployment are later phases.
 
-use dataforseo_proxy::{config, http, ledger, store, upstream};
+use dataforseo_proxy::{config, http, ledger, reconcile, store, upstream};
 
 use std::{path::Path, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -212,40 +212,27 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
     runtime.block_on(async move {
         // The credential lives only in `upstream` memory (§8.3 invariant 4).
         // The service starts without it and stored answers keep working
-        // (EC-09); calls needing upstream then return 503 credential_invalid.
-        let credential = match std::env::var("DFS_LOGIN_FILE")
-            .ok()
-            .zip(std::env::var("DFS_PASSWORD_FILE").ok())
-        {
-            Some((login_path, password_path)) => {
-                match upstream::Credential::from_files(
-                    std::path::Path::new(&login_path),
-                    std::path::Path::new(&password_path),
-                ) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        eprintln!(
-                            "warning: {e}; upstream calls will return 503 credential_invalid"
-                        );
-                        None
-                    }
-                }
-            }
-            None => {
-                eprintln!(
-                    "warning: DFS_LOGIN_FILE and DFS_PASSWORD_FILE are not set; \
-                     upstream calls will return 503 credential_invalid"
-                );
-                None
-            }
-        };
-
+        // (EC-09); paid calls then return 503 credential_invalid.
         let upstream = upstream::Upstream::new(
             settings.upstream.sandbox_base.clone(),
             settings.upstream.live_base.clone(),
-            credential,
+            None,
         )
         .map_err(|e| RunError::Failed(format!("cannot build upstream client: {e}")))?;
+        let credential_files = std::env::var_os("DFS_LOGIN_FILE")
+            .zip(std::env::var_os("DFS_PASSWORD_FILE"))
+            .map(|(login, password)| (PathBuf::from(login), PathBuf::from(password)));
+        match &credential_files {
+            Some((login, password)) => {
+                if let Err(e) = upstream.reload_credential(login, password) {
+                    eprintln!("warning: {e}; upstream calls will return 503 credential_invalid");
+                }
+            }
+            None => eprintln!(
+                "warning: DFS_LOGIN_FILE and DFS_PASSWORD_FILE are not set; \
+                 upstream calls will return 503 credential_invalid"
+            ),
+        }
         // One process is the only writer (plan §6.3): a second instance on
         // the same database refuses to start.
         let exclusive_lock = ledger::ExclusiveLock::acquire(&flags.db).map_err(RunError::Failed)?;
@@ -287,6 +274,14 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             );
             store.mark_storage_failed();
         }
+
+        // Reconciliation at startup and every 6 hours, and the credential
+        // watch (plan §6.2, EC-09). It runs beside the server.
+        tokio::spawn(reconcile::maintain(
+            reconcile::Reconciler::new(upstream.clone(), ledger.clone()),
+            credential_files,
+            reconcile::Schedule::default(),
+        ));
 
         let state = http::AppState {
             store,

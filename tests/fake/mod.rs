@@ -12,9 +12,11 @@
 //!   configured maximum (`set_cost_micro`, EC-03);
 //! - **dropped connection** — read the whole request, then close the socket
 //!   without answering (`set_drop_connections`, plan §8.2);
-//! - **id_list** — every `POST */id_list` path returns the calls it has
-//!   seen, with their tags and costs (the provider history the
-//!   reconciliation bead matches against, plan §6.2);
+//! - **id_list** — the three `POST */id_list` paths return the calls of
+//!   their own family in DataForSEO's history shape, paged, with the tag in
+//!   `metadata` when asked; end times in the future are rejected (plan §6.2).
+//!   `add_external_call` adds spend that did not come through the proxy;
+//! - **rejected credential** — `set_password` makes every other one HTTP 401;
 //! - **user_data** — the free `appendix/user_data` GET with a `login` field
 //!   the proxy must remove (plan §13.1).
 //!
@@ -33,6 +35,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -85,12 +88,16 @@ pub struct Call {
     pub task_id: String,
     /// The cost the fake reported for this call (config at the moment).
     pub cost_micro: i64,
+    /// When the fake saw it.
+    pub posted: OffsetDateTime,
 }
 
 struct Shared {
     config: Mutex<FakeConfig>,
     calls: Mutex<Vec<Call>>,
     counter: AtomicU64,
+    /// The only password accepted; `None` accepts any.
+    password: Mutex<Option<String>>,
 }
 
 /// Handle to the running fake. Clone cheaply; the state is shared.
@@ -114,6 +121,7 @@ impl FakeDfs {
             config: Mutex::new(config),
             calls: Mutex::new(Vec::new()),
             counter: AtomicU64::new(0),
+            password: Mutex::new(None),
         });
         let loop_shared = Arc::clone(&shared);
         tokio::spawn(async move {
@@ -197,6 +205,29 @@ impl FakeDfs {
             .no_cost = no_cost;
     }
 
+    /// Accept only this password; every other request gets HTTP 401.
+    pub fn set_password(&self, password: &str) {
+        *self.shared.password.lock().expect("fake password mutex") = Some(password.to_string());
+    }
+
+    /// A charged call the proxy did not make, in the history `posted` ago.
+    pub fn add_external_call(&self, path: &str, cost_micro: i64, posted: Duration) {
+        let n = self.shared.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared
+            .calls
+            .lock()
+            .expect("fake calls mutex")
+            .push(Call {
+                method: "POST".to_string(),
+                path: path.to_string(),
+                body: String::new(),
+                tag: None,
+                task_id: format!("fake-task-{n}"),
+                cost_micro,
+                posted: OffsetDateTime::now_utc() - posted,
+            });
+    }
+
     /// Every call the fake has seen so far.
     pub fn calls(&self) -> Vec<Call> {
         self.shared.calls.lock().expect("fake calls mutex").clone()
@@ -243,15 +274,22 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>) {
         tokio::time::sleep(config.delay).await;
     }
 
-    let body = if request.path == "/v3/appendix/user_data" {
+    let mut status = config.http_status;
+    let password = shared.password.lock().expect("fake password mutex").clone();
+    let body = if password.is_some_and(|p| request.password != p) {
+        status = 401;
+        json!({"status_code": 40_100, "status_message": "Not authorized.", "cost": 0})
+            .to_string()
+            .into_bytes()
+    } else if request.path == "/v3/appendix/user_data" {
         user_data_body()
     } else if request.path.ends_with("/id_list") {
-        id_list_body(&shared)
+        id_list_body(&shared, &request)
     } else {
         paid_body(&call, &config)
     };
 
-    let reason = match config.http_status {
+    let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -264,8 +302,7 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>) {
         _ => "Status",
     };
     let response = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        config.http_status,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let written = stream.write_all(response.as_bytes()).await;
@@ -278,6 +315,8 @@ struct RawRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    /// The password of the Basic header, empty without one.
+    password: String,
 }
 
 /// Read one HTTP/1.1 request: headers until the blank line, then
@@ -306,12 +345,16 @@ async fn read_request(stream: &mut TcpStream) -> Option<RawRequest> {
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut content_length = 0usize;
+    let mut password = String::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
             content_length = value.trim().parse().ok()?;
+        }
+        if name.trim().eq_ignore_ascii_case("authorization") {
+            password = basic_password(value.trim()).unwrap_or_default();
         }
     }
     if content_length > 4 * 1024 * 1024 {
@@ -326,7 +369,21 @@ async fn read_request(stream: &mut TcpStream) -> Option<RawRequest> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    Some(RawRequest { method, path, body })
+    Some(RawRequest {
+        method,
+        path,
+        body,
+        password,
+    })
+}
+
+fn basic_password(header: &str) -> Option<String> {
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(header.strip_prefix("Basic ")?)
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    Some(text.split_once(':')?.1.to_string())
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -350,6 +407,7 @@ fn record_call(request: &RawRequest, shared: &Shared) -> Call {
         tag,
         task_id,
         cost_micro,
+        posted: OffsetDateTime::now_utc(),
     };
     shared
         .calls
@@ -402,39 +460,60 @@ fn paid_body(call: &Call, config: &FakeConfig) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Provider history (plan §6.2): the calls the fake has seen, each with its
-/// `post_data` (holding the tag) and the cost it reported. The reconciliation
-/// bead matches ledger rows against this list.
-fn id_list_body(shared: &Shared) -> Vec<u8> {
-    let calls = shared.calls.lock().expect("fake calls mutex");
-    let tasks: Vec<Value> = calls
-        .iter()
-        .filter(|c| {
-            c.method == "POST"
-                && c.path.starts_with("/v3/")
-                && c.path != "/v3/appendix/user_data"
-                && !c.path.ends_with("/id_list")
+/// Provider history (plan §6.2) as `id_list` returns it: the charged calls of
+/// the endpoint's family between the two times, one page of them, with the
+/// tag under `metadata` when asked. A `datetime_to` in the future is task
+/// error 40501, as observed on the real API.
+fn id_list_body(shared: &Shared, request: &RawRequest) -> Vec<u8> {
+    let asked: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let asked = &asked[0];
+    let time = |key: &str| asked[key].as_str().map(str::to_owned).unwrap_or_default();
+    let (from, to) = (time("datetime_from"), time("datetime_to"));
+    let family = request.path.trim_end_matches("id_list");
+    let history_time = |at: OffsetDateTime| dataforseo_proxy::reconcile::provider_time(at);
+    let reply = |status: i64, result: Value| {
+        json!({
+            "status_code": 20_000,
+            "status_message": "Ok.",
+            "cost": 0,
+            "tasks": [{"status_code": status, "cost": 0, "result": result}],
         })
+        .to_string()
+        .into_bytes()
+    };
+    if to > history_time(OffsetDateTime::now_utc()) {
+        return reply(40_501, Value::Null);
+    }
+    let calls = shared.calls.lock().expect("fake calls mutex");
+    let offset = asked["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = asked["limit"].as_u64().unwrap_or(1000) as usize;
+    let entries: Vec<Value> = calls
+        .iter()
+        .filter(|c| c.method == "POST" && c.path.starts_with(family))
+        .filter(|c| !c.path.ends_with("/id_list"))
+        .filter(|c| {
+            let posted = history_time(c.posted);
+            posted >= from && posted <= to
+        })
+        .skip(offset)
+        .take(limit)
         .map(|c| {
             let mut entry = json!({
                 "id": c.task_id,
-                "status_code": 20_000,
+                "datetime_posted": history_time(c.posted),
+                "status": "20000",
                 "cost": micros_as_json_number(c.cost_micro),
             });
-            if let Some(tag) = &c.tag {
-                entry["post_data"] = json!({ "tag": tag });
+            if asked["include_metadata"] == true {
+                entry["metadata"] = json!({"api": "example"});
+                if let Some(tag) = &c.tag {
+                    entry["metadata"]["tag"] = json!(tag);
+                }
             }
             entry
         })
         .collect();
-    json!({
-        "status_code": 20_000,
-        "status_message": "Ok.",
-        "cost": 0,
-        "tasks": tasks,
-    })
-    .to_string()
-    .into_bytes()
+    reply(20_000, Value::Array(entries))
 }
 
 /// The free endpoint (plan §13.1): carries a `login` field the proxy must
@@ -535,12 +614,24 @@ mod tests {
         let _ = stream.read_to_end(&mut ignored).await;
 
         let mut stream = TcpStream::connect(fake.addr).await.expect("connect 2");
-        let head = "POST /v3/serp/id_list HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
+        let query = json!([{
+            "datetime_from": "2000-01-01 00:00:00 +00:00",
+            "datetime_to": dataforseo_proxy::reconcile::provider_time(OffsetDateTime::now_utc()),
+            "include_metadata": true,
+        }])
+        .to_string();
+        let head = format!(
+            "POST /v3/serp/id_list HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            query.len()
+        );
         stream
             .write_all(head.as_bytes())
             .await
             .expect("send head 2");
-        stream.write_all(b"{}").await.expect("send body 2");
+        stream
+            .write_all(query.as_bytes())
+            .await
+            .expect("send body 2");
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.expect("read 2");
         let text = String::from_utf8(response).expect("utf8");
@@ -549,6 +640,7 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(text.split("\r\n\r\n").nth(1).expect("body after headers"))
                 .expect("json");
-        assert_eq!(parsed["tasks"].as_array().expect("tasks").len(), 1);
+        let result = &parsed["tasks"][0]["result"];
+        assert_eq!(result.as_array().expect("result").len(), 1);
     }
 }

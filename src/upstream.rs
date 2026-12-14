@@ -1,12 +1,17 @@
 //! The only module that holds the credential or calls DataForSEO (plan §6.1).
 //!
-//! The credential is read once at startup from the files named by
-//! `DFS_LOGIN_FILE` and `DFS_PASSWORD_FILE` (plan §11). It lives only here,
-//! in a redacted wrapper, and never reaches a log, an error body or an
+//! The credential comes from the files named by `DFS_LOGIN_FILE` and
+//! `DFS_PASSWORD_FILE` (plan §11), re-read while running so rotation needs no
+//! restart (EC-09). It lives only here, in a redacted wrapper, and never reaches a log, an error body or an
 //! argument list. Redirects are disabled and the upstream host is fixed, so
 //! the proxy cannot be turned into a relay (plan §11).
 
-use std::{fmt, path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    path::Path,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use zeroize::Zeroize;
@@ -82,8 +87,26 @@ struct Inner {
     sandbox_base: String,
     live_base: String,
     client: reqwest::Client,
-    credential: Option<Credential>,
+    credential: RwLock<CredentialState>,
 }
+
+/// The credential in use and whether DataForSEO has rejected it (EC-09).
+struct CredentialState {
+    credential: Option<Arc<Credential>>,
+    rejected: bool,
+    /// Bumped on every change, so a late 401 for an old credential does not
+    /// condemn its replacement.
+    generation: u64,
+}
+
+/// The free history endpoints (plan §6.2), the only paths `call_history` takes.
+pub const HISTORY_PATHS: [&str; 3] = [
+    "/v3/serp/id_list",
+    "/v3/keywords_data/id_list",
+    "/v3/dataforseo_labs/id_list",
+];
+
+const USER_DATA_PATH: &str = "/v3/appendix/user_data";
 
 #[derive(Debug)]
 pub enum UpstreamError {
@@ -151,13 +174,109 @@ impl Upstream {
                 sandbox_base,
                 live_base,
                 client,
-                credential,
+                credential: RwLock::new(CredentialState {
+                    credential: credential.map(Arc::new),
+                    rejected: false,
+                    generation: 0,
+                }),
             }),
         })
     }
 
-    pub fn has_credential(&self) -> bool {
-        self.inner.credential.is_some()
+    /// A credential is loaded and DataForSEO has not rejected it: the
+    /// condition for sending a paid call (EC-09, `dfs_credential_ok`).
+    pub fn credential_ok(&self) -> bool {
+        let state = self.state();
+        state.credential.is_some() && !state.rejected
+    }
+
+    fn state(&self) -> std::sync::RwLockReadGuard<'_, CredentialState> {
+        self.inner
+            .credential
+            .read()
+            .expect("credential lock is never poisoned")
+    }
+
+    fn current(&self) -> Result<(Arc<Credential>, u64), UpstreamError> {
+        let state = self.state();
+        match &state.credential {
+            Some(c) => Ok((Arc::clone(c), state.generation)),
+            None => Err(UpstreamError::CredentialMissing),
+        }
+    }
+
+    /// Re-read the credential files. Returns whether the credential changed;
+    /// a changed one starts out not rejected. Unreadable files leave the
+    /// proxy without a credential, and the error says why.
+    pub fn reload_credential(
+        &self,
+        login_path: &Path,
+        password_path: &Path,
+    ) -> Result<bool, UpstreamError> {
+        let loaded = Credential::from_files(login_path, password_path);
+        let mut state = self
+            .inner
+            .credential
+            .write()
+            .expect("credential lock is never poisoned");
+        let unchanged = match (&state.credential, &loaded) {
+            (Some(old), Ok(new)) => {
+                old.login.expose() == new.login.expose()
+                    && old.password.expose() == new.password.expose()
+            }
+            (None, Err(_)) => true,
+            _ => false,
+        };
+        let (credential, result) = match loaded {
+            Ok(c) => (Some(Arc::new(c)), Ok(!unchanged)),
+            Err(e) => (None, Err(e)),
+        };
+        if !unchanged {
+            state.generation += 1;
+            state.rejected = false;
+            state.credential = credential;
+        }
+        result
+    }
+
+    /// Record what an HTTP status says about the credential of `generation`.
+    fn note_status(&self, generation: u64, status: u16) {
+        let rejected = match status {
+            401 => true,
+            200..=299 => false,
+            _ => return,
+        };
+        let mut state = self
+            .inner
+            .credential
+            .write()
+            .expect("credential lock is never poisoned");
+        if state.generation == generation && state.rejected != rejected {
+            state.rejected = rejected;
+            if rejected {
+                eprintln!("warning: DataForSEO rejected the credential (HTTP 401)");
+            } else {
+                eprintln!("DataForSEO accepts the credential again");
+            }
+        }
+    }
+
+    /// Test the credential with the free `user_data` call (EC-09). A network
+    /// failure says nothing about the credential and leaves the state as is.
+    pub async fn check_credential(&self) -> Result<(), UpstreamError> {
+        self.call_free(HostKind::Live, USER_DATA_PATH)
+            .await
+            .map(|_| ())
+    }
+
+    /// POST one free `id_list` request to the live host (plan §6.2).
+    pub async fn call_history(
+        &self,
+        path: &'static str,
+        body: Bytes,
+    ) -> Result<UpstreamReply, UpstreamError> {
+        assert!(HISTORY_PATHS.contains(&path), "not a history path: {path}");
+        self.call(HostKind::Live, path, body).await
     }
 
     /// POST one call to the sandbox. The Basic password sent upstream is the
@@ -183,10 +302,7 @@ impl Upstream {
         path: &str,
         body: Bytes,
     ) -> Result<UpstreamReply, UpstreamError> {
-        let credential = match self.inner.credential.as_ref() {
-            Some(c) => c,
-            None => return Err(UpstreamError::CredentialMissing),
-        };
+        let (credential, generation) = self.current()?;
         let base = match kind {
             HostKind::Live => &self.inner.live_base,
             HostKind::Sandbox => &self.inner.sandbox_base,
@@ -199,13 +315,14 @@ impl Upstream {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::AUTHORIZATION,
-                basic_auth_header(credential),
+                basic_auth_header(&credential),
             )
             .body(body)
             .send()
             .await
             .map_err(classify)?;
         let status = response.status().as_u16();
+        self.note_status(generation, status);
         let body = response.bytes().await.map_err(classify)?;
         Ok(UpstreamReply {
             http_status: status,
@@ -221,10 +338,7 @@ impl Upstream {
         kind: HostKind,
         path: &str,
     ) -> Result<UpstreamReply, UpstreamError> {
-        let credential = match self.inner.credential.as_ref() {
-            Some(c) => c,
-            None => return Err(UpstreamError::CredentialMissing),
-        };
+        let (credential, generation) = self.current()?;
         let base = match kind {
             HostKind::Live => &self.inner.live_base,
             HostKind::Sandbox => &self.inner.sandbox_base,
@@ -236,12 +350,13 @@ impl Upstream {
             .get(&url)
             .header(
                 reqwest::header::AUTHORIZATION,
-                basic_auth_header(credential),
+                basic_auth_header(&credential),
             )
             .send()
             .await
             .map_err(classify)?;
         let status = response.status().as_u16();
+        self.note_status(generation, status);
         let body = response.bytes().await.map_err(classify)?;
         Ok(UpstreamReply {
             http_status: status,

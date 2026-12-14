@@ -9,6 +9,7 @@ Measured on 2026-12-14 with one account, unless marked otherwise. These are obse
 | The sandbox echoes the request, including `tag` | Sent a marker tag | Smoke test |
 | The sandbox sometimes fails to connect | One TLS timeout in four attempts | Smoke test retries the connection |
 | `id_list` returns past calls with cost, time, request fields and `tag` | Read 651 calls from the SERP, keyword-data and Labs families; balance unchanged | Reconciliation |
+| `id_list` returns entries in `tasks[0].result`, with the request fields under `metadata`; metadata is offered only for tasks of the last month; 10 calls a minute | Official reference, not measured | Reconciliation reads in two slices and paces its pages |
 | `id_list` rejects an end time in the future | Error `40501` | Ask for times up to a few seconds ago |
 | Live SERP responses can be downloaded again by id for free | 253 fetched from `task_get/advanced/{id}`; balance unchanged | Possible recovery aid; not used |
 | That reply repeats the original `cost` | Reply said $0.002, balance did not move | A cost in a body is not proof of a charge |

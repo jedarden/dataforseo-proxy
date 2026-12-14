@@ -10,5 +10,6 @@ Decisions, reviews and operating notes for this application.
 | [config-and-validation.md](config-and-validation.md) | Configuration surface, the first endpoint list, exact-match routing, and the money type |
 | [ledger-and-budgets.md](ledger-and-budgets.md) | The ledger: reservations, budgets, settlement states, crash recovery, the single writer |
 | [reuse-and-storage.md](reuse-and-storage.md) | Reuse windows and `X-DFS-Max-Age`, per-key single-flight, the surviving upstream call, the §12 gate, and storage-failure behavior |
+| [reconciliation.md](reconciliation.md) | Matching the ledger to provider history, and the credential watch |
 
 Added as the work lands: `live-verification.md`, `rotate-credentials.md`.

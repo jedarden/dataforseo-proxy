@@ -17,7 +17,7 @@
 //!
 //! Invariant 5 (plan §8.3): a ledger row's counted amount falls only through
 //! settlement ([`Ledger::record_response_and_settle`]), a connection refused
-//! before sending ([`Ledger::refund`]) or reconciliation (a later bead).
+//! before sending ([`Ledger::refund`]) or reconciliation ([`crate::reconcile`]).
 
 use std::{
     collections::BTreeMap,
@@ -242,6 +242,10 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
+    }
+
     pub fn budgets(&self) -> &Budgets {
         &self.budgets
     }
@@ -429,7 +433,7 @@ impl Ledger {
 
     /// Startup crash recovery (plan §8.2): every `reserved` row left behind
     /// by a killed process becomes `unknown`, still counting in full.
-    /// Reconciliation (a later bead) replaces it with the provider's actual
+    /// Reconciliation replaces it with the provider's actual
     /// cost. Returns the number of rows converted.
     pub fn convert_leftover_reservations(&self) -> Result<usize, LedgerError> {
         let conn = self.db.connection();
@@ -533,13 +537,13 @@ fn update_settle_state(
 
 /// `BEGIN IMMEDIATE` (plan §6.3) with a guard: any early return rolls back,
 /// only [`WriteTx::commit`] keeps the writes.
-struct WriteTx<'a> {
+pub(crate) struct WriteTx<'a> {
     conn: &'a Connection,
     committed: bool,
 }
 
 impl<'a> WriteTx<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self, LedgerError> {
+    pub(crate) fn begin(conn: &'a Connection) -> Result<Self, LedgerError> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(WriteTx {
             conn,
@@ -547,7 +551,7 @@ impl<'a> WriteTx<'a> {
         })
     }
 
-    fn commit(mut self) -> Result<(), LedgerError> {
+    pub(crate) fn commit(mut self) -> Result<(), LedgerError> {
         self.conn.execute_batch("COMMIT")?;
         self.committed = true;
         Ok(())
