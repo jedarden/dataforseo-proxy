@@ -7,11 +7,11 @@
     "shard_split": 98304,
     "shard_target": 32768
   },
-  "created_at": "2026-12-14T20:53:25.296752243Z",
-  "event_count": 75,
+  "created_at": "2026-12-14T21:36:13.702174054Z",
+  "event_count": 77,
   "format": "checkpoint-set-v2",
   "issue_count": 15,
-  "max_local_ingestion_sequence": 75,
+  "max_local_ingestion_sequence": 77,
   "profile": "native-v1",
   "receipt_count": 0,
   "redaction_record_count": 0,
@@ -19,13 +19,13 @@
   "segments": [],
   "shards": [
     {
-      "byte_length": 38694,
+      "byte_length": 38805,
       "class": "issue",
       "has_oversize_records": false,
-      "path": "set/shard/d2f1917c4a13b7c26187ca193c1924d5d71b12ea4d4ce6e3c61a0b825f398374.jsonl",
+      "path": "set/shard/d9f79c0d8750d72b65facd3c35ccada8d2da718bd229a089ca11931b9fbdebbc.jsonl",
       "prefix": "",
       "record_count": 15,
-      "sha256": "d2f1917c4a13b7c26187ca193c1924d5d71b12ea4d4ce6e3c61a0b825f398374"
+      "sha256": "d9f79c0d8750d72b65facd3c35ccada8d2da718bd229a089ca11931b9fbdebbc"
     },
     {
       "byte_length": 3457,
@@ -37,11 +37,11 @@
       "sha256": "3ee6a1a64bd2000b278ce6428b6839cff2a321e2e58be3bc2f9af90cb63cb90a"
     }
   ],
-  "snapshot_sequence": 75,
+  "snapshot_sequence": 77,
   "store_uuid": "c92bc95d-da2c-d1f5-868c-703ce16912b8",
   "tail": {
-    "byte_length": 34808,
-    "event_count": 75,
+    "byte_length": 35480,
+    "event_count": 77,
     "has_oversize_records": false,
     "origin_range": {
       "first": [
@@ -50,15 +50,15 @@
       ],
       "last": [
         "c92bc95d-da2c-d1f5-868c-703ce16912b8",
-        75
+        77
       ]
     },
-    "path": "set/seg/01377445a848559d7b142436f3f6cfc97e874bb7c4e2f038eb3ffa730c906659.jsonl",
+    "path": "set/seg/c6b3682fc59ef933eb3832701b4dc8797f3b5b5a871af9725a589c5f39fb560c.jsonl",
     "sequence_range": [
       1,
-      75
+      77
     ],
-    "sha256": "01377445a848559d7b142436f3f6cfc97e874bb7c4e2f038eb3ffa730c906659"
+    "sha256": "c6b3682fc59ef933eb3832701b4dc8797f3b5b5a871af9725a589c5f39fb560c"
   },
-  "total_record_count": 95
+  "total_record_count": 97
 }
