@@ -1,0 +1,10 @@
+# Notes
+
+Decisions, reviews and operating notes for this application.
+
+| File | Holds |
+|---|---|
+| [constraints.md](constraints.md) | Rules that come from the environment rather than the design |
+| [plan-review-2026-12-14.md](plan-review-2026-12-14.md) | Review of the first plan and the decisions it forced |
+
+Added as the work lands: `live-verification.md`, `rotate-credentials.md`.

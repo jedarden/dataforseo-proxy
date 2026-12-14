@@ -1,0 +1,31 @@
+bead_cli:
+  backend: bead-rs
+
+worker:
+  generation_max_per_dispatch: 1
+  enforce_shipped_work: true
+
+gates:
+  - type: command
+    commands:
+      - bash scripts/gate.sh
+
+strands:
+  pluck:
+    exclude_labels: [human, proposal-pending, umbrella, later-phase, deferred, blocked]
+    split_after_failures: 0
+  weave:
+    enabled: false
+  unravel:
+    enabled: false
+
+prompt:
+  context_files:
+    - AGENTS.md
+    - docs/notes/constraints.md
+    - docs/plan/plan.md
+  instructions: |
+    This repository is public: no credentials, real API responses, researched
+    keywords or private project names in code, commits or beads. Never make a
+    paid DataForSEO call unless the bead says so. Stage named paths only. Run
+    `bash scripts/gate.sh` before closing a bead and record the result.
