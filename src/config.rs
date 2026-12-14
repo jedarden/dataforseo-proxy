@@ -377,9 +377,9 @@ impl Settings {
         }
         if let Some(bucket) = &self.backup.bucket {
             let well_formed = (3..=63).contains(&bucket.len())
-                && bucket
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.');
+                && bucket.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.'
+                });
             if !well_formed {
                 return Err(ConfigError(
                     "backup.bucket must be 3-63 lowercase letters, digits, dots or dashes"

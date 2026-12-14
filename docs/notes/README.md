@@ -11,5 +11,6 @@ Decisions, reviews and operating notes for this application.
 | [ledger-and-budgets.md](ledger-and-budgets.md) | The ledger: reservations, budgets, settlement states, crash recovery, the single writer |
 | [reuse-and-storage.md](reuse-and-storage.md) | Reuse windows and `X-DFS-Max-Age`, per-key single-flight, the surviving upstream call, the §12 gate, and storage-failure behavior |
 | [reconciliation.md](reconciliation.md) | Matching the ledger to provider history, and the credential watch |
+| [backup-and-restore.md](backup-and-restore.md) | The snapshot cycle, download-and-open verification, retention, startup restore (EC-13), and the manual restore command |
 
 Added as the work lands: `live-verification.md`, `rotate-credentials.md`.

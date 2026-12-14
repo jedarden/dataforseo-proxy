@@ -502,7 +502,7 @@ fn keep_two_newest_pre_migration_copies(dir: &Path) {
             .collect(),
         Err(_) => return,
     };
-    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    copies.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
     for (_, path) in copies.into_iter().skip(2) {
         if let Err(e) = std::fs::remove_file(&path) {
             eprintln!("warning: cannot remove old {}: {e}", path.display());

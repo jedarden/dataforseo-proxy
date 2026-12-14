@@ -29,6 +29,23 @@ project_monthly_usd = "10"        # default for every project
 # How old a stored response may be and still answer a request, in days.
 default_days = 30
 
+[backup]
+# Automatic snapshots (plan §13.3): five minutes after start and then every
+# six hours, an SQLite online backup is integrity-checked, gzipped and
+# uploaded to any S3-compatible bucket, downloaded again and verified, and
+# pruned to 28 six-hourly plus 12 monthly copies. On startup a missing or
+# corrupt database is restored from the newest snapshot; an empty bucket
+# starts empty and an unreachable bucket stops startup with exit 1. To run
+# without backup, omit this section (or leave endpoint_url and bucket
+# unset — they are only valid together).
+#
+# The bucket signing files are named by the DFS_S3_ACCESS_KEY_FILE and
+# DFS_S3_SECRET_KEY_FILE environment variables (file names, never values).
+endpoint_url = "http://minio.internal:9000"   # scheme://host[:port], path-style
+bucket = "dataforseo-proxy-snapshots"
+# region = "us-east-1"          # optional, default us-east-1
+# prefix = "dataforseo-proxy/"  # optional, default dataforseo-proxy/
+
 [upstream]
 # The two DataForSEO hosts. The defaults are correct in production; tests
 # override them to point at a local fake. Change them only to run the

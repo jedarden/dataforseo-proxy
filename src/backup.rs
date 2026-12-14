@@ -42,10 +42,10 @@ use std::{
 };
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use std::io::{Read, Write};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use time::{OffsetDateTime, macros::format_description};
+use std::io::{Read, Write};
+use time::{OffsetDateTime, PrimitiveDateTime, macros::format_description};
 use zeroize::Zeroize;
 
 use crate::{store::Db, upstream::Secret};
@@ -63,6 +63,11 @@ pub const KEEP_MONTHLY: usize = 12;
 /// `YYYYMMDDTHHMMSSZ` — sorts lexicographically by time.
 const STAMP: &[time::format_description::FormatItem<'static>] =
     format_description!("[year][month][day]T[hour][minute][second]Z");
+/// The same shape without the zone, for *parsing*: an `OffsetDateTime`
+/// cannot be parsed without an offset component, so snapshot stamps are
+/// parsed as a plain datetime and assumed UTC.
+const STAMP_BODY: &[time::format_description::FormatItem<'static>] =
+    format_description!("[year][month][day]T[hour][minute][second]");
 const SNAPSHOT_STEM: &str = "snapshot-";
 const SNAPSHOT_SUFFIX: &str = ".db.gz";
 
@@ -133,10 +138,12 @@ fn parse_snapshot_key(key: &str) -> Option<OffsetDateTime> {
     let pos = key.rfind(SNAPSHOT_STEM)?;
     let rest = &key[pos + SNAPSHOT_STEM.len()..];
     let stem = rest.strip_suffix(SNAPSHOT_SUFFIX)?;
-    if stem.len() != 16 {
+    if stem.len() != 16 || !stem.ends_with('Z') {
         return None;
     }
-    OffsetDateTime::parse(stem, &STAMP).ok()
+    PrimitiveDateTime::parse(&stem[..15], &STAMP_BODY)
+        .ok()
+        .map(|dt| dt.assume_utc())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -282,14 +289,27 @@ pub struct S3Credentials {
 }
 
 impl S3Credentials {
+    /// Read the two signing files named by the environment (plan §13.3).
     pub fn from_env_files() -> Result<Self, BackupError> {
         let id_path = std::env::var("DFS_S3_ACCESS_KEY_FILE")
             .map_err(|_| BackupError::Object("DFS_S3_ACCESS_KEY_FILE is not set".to_string()))?;
         let value_path = std::env::var("DFS_S3_SECRET_KEY_FILE")
             .map_err(|_| BackupError::Object("DFS_S3_SECRET_KEY_FILE is not set".to_string()))?;
+        Self::from_files(Path::new(&id_path), Path::new(&value_path))
+    }
+
+    /// Read the two signing files by explicit path. `from_env_files`
+    /// delegates here; tests name temporary files directly.
+    pub fn from_files(id_path: &Path, value_path: &Path) -> Result<Self, BackupError> {
         Ok(Self {
-            access_id: Secret::new(read_key_file(&id_path, "DFS_S3_ACCESS_KEY_FILE")?),
-            signing_value: Secret::new(read_key_file(&value_path, "DFS_S3_SECRET_KEY_FILE")?),
+            access_id: Secret::new(read_key_file(
+                id_path.to_string_lossy().as_ref(),
+                "DFS_S3_ACCESS_KEY_FILE",
+            )?),
+            signing_value: Secret::new(read_key_file(
+                value_path.to_string_lossy().as_ref(),
+                "DFS_S3_SECRET_KEY_FILE",
+            )?),
         })
     }
 }
@@ -393,12 +413,14 @@ impl S3ObjectStore {
         let payload_hash = hex_sha256(&body);
         let amz_date = now_stamp();
         let authorization = sigv4_authorization(
-            method.as_str(),
-            path,
-            query,
-            &self.host,
-            &payload_hash,
-            &amz_date,
+            &SigV4Request {
+                method: method.as_str(),
+                canonical_uri: path,
+                canonical_query: query,
+                host: &self.host,
+                payload_sha256_hex: &payload_hash,
+                amz_date: &amz_date,
+            },
             &self.region,
             self.signing.access_id.expose(),
             self.signing.signing_value.expose(),
@@ -454,13 +476,26 @@ impl ObjectStore for S3ObjectStore {
             );
             let path = format!("/{}", uri_encode(&self.bucket, false));
             let response = self
-                .signed_request(reqwest::Method::GET, &path, &query, Vec::new(), "list snapshots")
+                .signed_request(
+                    reqwest::Method::GET,
+                    &path,
+                    &query,
+                    Vec::new(),
+                    "list snapshots",
+                )
                 .await?;
             let xml = response
                 .text()
                 .await
                 .map_err(|e| BackupError::Object(format!("list snapshots: {e}")))?;
-            Ok(extract_xml_keys(&xml))
+            // S3 lists full object keys; the ObjectStore contract is
+            // prefix-relative, so the configured prefix is stripped here.
+            // Objects outside the prefix are not our snapshots and are
+            // skipped.
+            Ok(extract_xml_keys(&xml)
+                .into_iter()
+                .filter_map(|key| key.strip_prefix(&self.prefix).map(str::to_string))
+                .collect())
         })
     }
 
@@ -468,7 +503,13 @@ impl ObjectStore for S3ObjectStore {
         Box::pin(async move {
             let path = self.object_path(key);
             let response = self
-                .signed_request(reqwest::Method::GET, &path, "", Vec::new(), "download snapshot")
+                .signed_request(
+                    reqwest::Method::GET,
+                    &path,
+                    "",
+                    Vec::new(),
+                    "download snapshot",
+                )
                 .await?;
             response
                 .bytes()
@@ -528,24 +569,36 @@ fn extract_xml_keys(xml: &str) -> Vec<String> {
     keys
 }
 
+/// The canonical inputs of one SigV4 request (plan §13.3).
+struct SigV4Request<'a> {
+    method: &'a str,
+    canonical_uri: &'a str,
+    canonical_query: &'a str,
+    host: &'a str,
+    payload_sha256_hex: &'a str,
+    amz_date: &'a str,
+}
+
 /// AWS Signature Version 4 for one request (plan §13.3). Returns the
 /// `Authorization` header value.
 fn sigv4_authorization(
-    method: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    host: &str,
-    payload_sha256_hex: &str,
-    amz_date: &str,
+    request: &SigV4Request<'_>,
     region: &str,
     access_id: &str,
     signing_value: &str,
 ) -> String {
+    let SigV4Request {
+        method,
+        canonical_uri,
+        canonical_query,
+        host,
+        payload_sha256_hex,
+        amz_date,
+    } = request;
     let day = &amz_date[..8];
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical_headers = format!(
-        "host:{host}\nx-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n"
-    );
+    let canonical_headers =
+        format!("host:{host}\nx-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n");
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
     );
@@ -643,17 +696,15 @@ fn gunzip_snapshot(bytes: &[u8]) -> Result<Vec<u8>, BackupError> {
 /// (plan §8.2).
 async fn quick_check_ok(path: &Path) -> Result<bool, BackupError> {
     let path = path.to_path_buf();
-    Ok(tokio::task::spawn_blocking(move || {
-        match Connection::open(&path) {
-            Err(_) => false,
-            Ok(conn) => matches!(
-                conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)),
-                Ok(text) if text == "ok"
-            ),
-        }
+    tokio::task::spawn_blocking(move || match Connection::open(&path) {
+        Err(_) => false,
+        Ok(conn) => matches!(
+            conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)),
+            Ok(text) if text == "ok"
+        ),
     })
     .await
-    .map_err(|e| BackupError::Internal(format!("quick-check worker stopped: {e}")))?)
+    .map_err(|e| BackupError::Internal(format!("quick-check worker stopped: {e}")))
 }
 
 /// Rename a corrupt database (and its WAL/SHM side files) to
@@ -673,9 +724,12 @@ fn rename_corrupt(db_path: &Path, stamp: &str) -> Result<(), BackupError> {
 /// Open a snapshot file, check it and read its row counts. The file is
 /// deleted on failure, so a bad restore never leaves a plausible-looking
 /// database behind.
-async fn open_and_check(path: &Path, expected: Option<RowCounts>) -> Result<RowCounts, BackupError> {
+async fn open_and_check(
+    path: &Path,
+    expected: Option<RowCounts>,
+) -> Result<RowCounts, BackupError> {
     let scratch = path.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let conn = Connection::open(&scratch)?;
         let verdict: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if verdict != "ok" {
@@ -696,18 +750,14 @@ async fn open_and_check(path: &Path, expected: Option<RowCounts>) -> Result<RowC
     .await
     .map_err(|e| BackupError::Internal(format!("verify worker stopped: {e}")))?
     .inspect_err(|_| {
-        let _ = std::fs::remove_file(&path);
-    });
-    result
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 /// The newest snapshot's key, or `None` when the bucket holds none.
 async fn newest_snapshot_key(store: &Arc<dyn ObjectStore>) -> Result<Option<String>, BackupError> {
     let keys = store.list().await?;
-    Ok(snapshots_desc(&keys)
-        .into_iter()
-        .next()
-        .map(|(key, _)| key))
+    Ok(snapshots_desc(&keys).into_iter().next().map(|(key, _)| key))
 }
 
 /// Snapshot keys with timestamps, newest first. Unparseable keys are dropped.
@@ -716,7 +766,7 @@ fn snapshots_desc(keys: &[String]) -> Vec<(String, OffsetDateTime)> {
         .iter()
         .filter_map(|key| parse_snapshot_key(key).map(|ts| (key.clone(), ts)))
         .collect();
-    parsed.sort_by(|a, b| b.1.cmp(&a.1));
+    parsed.sort_by_key(|(_, ts)| std::cmp::Reverse(*ts));
     parsed
 }
 
@@ -1024,21 +1074,27 @@ mod tests {
     #[test]
     fn sigv4_header_shape_is_complete() {
         let authorization = sigv4_authorization(
-            "PUT",
-            "/bucket/snapshot-x.db.gz",
-            "",
-            "s3.example.test",
-            "abc123",
-            "20261214T120000Z",
+            &SigV4Request {
+                method: "PUT",
+                canonical_uri: "/bucket/snapshot-x.db.gz",
+                canonical_query: "",
+                host: "s3.example.test",
+                payload_sha256_hex: "abc123",
+                amz_date: "20261214T120000Z",
+            },
             "us-east-1",
             "example-id-not-real",
             "example-value-not-real",
         );
         let scope = "20261214/us-east-1/s3/aws4_request";
         let expected_prefix = format!("AWS4-HMAC-SHA256 Credential=example-id-not-real/{scope}, ");
-        assert!(authorization.starts_with(&expected_prefix), "{authorization}");
         assert!(
-            authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+            authorization.starts_with(&expected_prefix),
+            "{authorization}"
+        );
+        assert!(
+            authorization
+                .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
         );
         let signature = authorization
             .rsplit(", Signature=")
