@@ -11,6 +11,8 @@ use std::{fmt, path::Path, sync::Arc, time::Duration};
 use bytes::Bytes;
 use zeroize::Zeroize;
 
+use crate::request::HostKind;
+
 /// A credential value with a redacted `Debug` and a wiped buffer (plan §11).
 pub struct Secret(String);
 
@@ -78,6 +80,7 @@ pub struct Upstream {
 
 struct Inner {
     sandbox_base: String,
+    live_base: String,
     client: reqwest::Client,
     credential: Option<Credential>,
 }
@@ -113,9 +116,13 @@ pub struct UpstreamReply {
 }
 
 impl Upstream {
-    /// `sandbox_base` is configuration so tests can point at a local fake;
-    /// production keeps the fixed sandbox host (plan §11).
-    pub fn new(sandbox_base: String, credential: Option<Credential>) -> reqwest::Result<Self> {
+    /// The two upstream bases are configuration so tests can point at local
+    /// fakes; production keeps the fixed hosts (plan §11).
+    pub fn new(
+        sandbox_base: String,
+        live_base: String,
+        credential: Option<Credential>,
+    ) -> reqwest::Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -124,6 +131,7 @@ impl Upstream {
         Ok(Upstream {
             inner: Arc::new(Inner {
                 sandbox_base,
+                live_base,
                 client,
                 credential,
             }),
@@ -154,10 +162,7 @@ impl Upstream {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::AUTHORIZATION,
-                format!(
-                    "Basic {}",
-                    basic_auth_value(credential.login.expose(), credential.password.expose())
-                ),
+                basic_auth_header(credential),
             )
             .body(body)
             .send()
@@ -170,6 +175,49 @@ impl Upstream {
             body,
         })
     }
+
+    /// GET one free endpoint (`appendix/user_data`) against the live or the
+    /// sandbox host. Free calls cost nothing, so they need no reservation
+    /// (plan §4: a paid request is one whose configured cost is above zero).
+    pub async fn call_free(
+        &self,
+        kind: HostKind,
+        path: &str,
+    ) -> Result<UpstreamReply, UpstreamError> {
+        let credential = match self.inner.credential.as_ref() {
+            Some(c) => c,
+            None => return Err(UpstreamError::CredentialMissing),
+        };
+        let base = match kind {
+            HostKind::Live => &self.inner.live_base,
+            HostKind::Sandbox => &self.inner.sandbox_base,
+        };
+        let url = format!("{base}{path}");
+        let response = self
+            .inner
+            .client
+            .get(&url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                basic_auth_header(credential),
+            )
+            .send()
+            .await
+            .map_err(classify)?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.map_err(classify)?;
+        Ok(UpstreamReply {
+            http_status: status,
+            body,
+        })
+    }
+}
+
+fn basic_auth_header(credential: &Credential) -> String {
+    format!(
+        "Basic {}",
+        basic_auth_value(credential.login.expose(), credential.password.expose())
+    )
 }
 
 fn classify(e: reqwest::Error) -> UpstreamError {

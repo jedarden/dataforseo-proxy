@@ -1,0 +1,79 @@
+# Example configuration for dataforseo-proxy (plan §13.1).
+#
+# Start with `dataforseo-proxy serve --config /path/to/this-file.toml`.
+# Precedence: built-in defaults < this TOML file < DFS_* environment
+# variables < command-line flags. Invalid values stop startup with the key
+# name; unknown keys are rejected. `dataforseo-proxy check-config
+# --config …` prints the effective configuration and never prints a
+# credential value.
+#
+# Credentials are NOT configured here. The API login and password come from
+# two files named by the DFS_LOGIN_FILE and DFS_PASSWORD_FILE environment
+# variables; in deployment they are mounted from the secret store. A
+# deployment manifest lives in the operator's private GitOps repository;
+# this file is a generic copy.
+
+[budget]
+# Monthly spending limits. Values are plain decimal strings; they are held
+# as integer micro-dollars internally, so at most six fractional digits.
+account_monthly_usd = "50"        # the whole account, every project together
+project_monthly_usd = "10"        # default for every project
+
+[budget.projects]
+# Per-project overrides. Project names are the Basic usernames callers
+# send; they must match [a-z0-9][a-z0-9._-]{0,63} and `external` is
+# reserved for spend that bypassed the proxy.
+# example-project = "25"
+
+[reuse]
+# How old a stored response may be and still answer a request, in days.
+default_days = 30
+
+[upstream]
+# The two DataForSEO hosts. The defaults are correct in production; tests
+# override them to point at a local fake. Change them only to run the
+# proxy against the sandbox by default, never to relay to another service.
+sandbox_base = "https://sandbox.dataforseo.com"
+live_base = "https://api.dataforseo.com"
+
+# The endpoint list is exact-match: a request whose path is not exactly one
+# of these is refused with 403 endpoint_not_allowed, for both /v3/… (live)
+# and /sandbox/v3/…. `max_cost_usd = "0"` marks a free endpoint, which is
+# forwarded but never stored and never charged. Paid endpoints below are
+# the plan's first list, all with a 30-day reuse window.
+
+[[endpoint]]
+path = "/v3/serp/google/organic/live/advanced"
+max_cost_usd = "0.05"
+
+[[endpoint]]
+path = "/v3/keywords_data/google_ads/search_volume/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/dataforseo_labs/google/keyword_ideas/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/dataforseo_labs/google/keyword_suggestions/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/dataforseo_labs/google/keyword_overview/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/dataforseo_labs/google/ranked_keywords/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/dataforseo_labs/google/bulk_traffic_estimation/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/dataforseo_labs/google/domain_rank_overview/live"
+max_cost_usd = "0.15"
+
+[[endpoint]]
+path = "/v3/appendix/user_data"
+max_cost_usd = "0"

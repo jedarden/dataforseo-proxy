@@ -1,9 +1,19 @@
 //! Routes, headers and error bodies (plan §6.1, §14.1, §14.4).
 //!
-//! Phase 0 registers one route per configured endpoint under `/sandbox`
-//! (§14.1) and refuses everything else, so the proxy cannot be turned into a
-//! generic gateway (§3). Request bodies above 1 MiB are refused; response
-//! bodies are returned exactly as DataForSEO sent them.
+//! Every configured endpoint is registered as an **exact-match** route for
+//! both host kinds: `/v3/…` (live) and `/sandbox/v3/…`. There is no prefix
+//! or wildcard matching, so a crafted path cannot turn the proxy into a
+//! relay (plan §3, §11). Everything else falls to the fallback and is
+//! refused with 403 `endpoint_not_allowed`.
+//!
+//! Sandbox paid routes store and replay answers (EC-14). Live **paid**
+//! routes are registered but refuse until the ledger turns them on —
+//! plan §3 requires a committed reservation before any paid request, so
+//! this build has no code path that sends one. Live **free** endpoints
+//! (`max_cost_usd = "0"`, here `appendix/user_data`) are forwarded without
+//! storing, and `login` is removed from the response (plan §13.1). Request
+//! bodies above 1 MiB are refused; response bodies are returned exactly as
+//! DataForSEO sent them.
 
 use std::sync::Arc;
 
@@ -16,9 +26,10 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine as _;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
+    config::EndpointRoute,
     request::{self, BodyError, HostKind},
     store::{NewResponse, Store, now_rfc3339},
     upstream::{Upstream, UpstreamError},
@@ -31,15 +42,27 @@ pub const BODY_LIMIT: usize = 1_048_576;
 pub struct AppState {
     pub store: Store,
     pub upstream: Upstream,
-    pub endpoints: Arc<Vec<String>>,
+    pub endpoints: Arc<Vec<EndpointRoute>>,
 }
 
 pub fn router(state: AppState) -> Router {
     let mut app = Router::new()
         .route("/health", get(|| async { "ok\n" }))
         .route("/ready", get(ready));
-    for path in state.endpoints.iter() {
-        app = app.route(&format!("/sandbox{path}"), post(sandbox_call));
+    for endpoint in state.endpoints.iter() {
+        if endpoint.max_cost.is_paid() {
+            // Paid: the sandbox route works today; the live route refuses
+            // until the ledger owns reservations (plan §3, §9 Phase 1).
+            app = app
+                .route(&format!("/sandbox{}", endpoint.path), post(sandbox_call))
+                .route(&endpoint.path, post(live_paid_not_served));
+        } else {
+            // Free: forwarded against both hosts, never stored (§13.1).
+            app = app.route(&endpoint.path, get(free_call_live)).route(
+                &format!("/sandbox{}", endpoint.path),
+                get(free_call_sandbox),
+            );
+        }
     }
     app.fallback(not_allowed).with_state(state)
 }
@@ -63,6 +86,80 @@ async fn not_allowed(uri: axum::http::Uri) -> Response {
         "endpoint_not_allowed",
         &format!("endpoint {} is not in the configuration", uri.path()),
     )
+}
+
+/// Live paid routes exist so the endpoint list is exact on both host kinds,
+/// but they refuse until the ledger turns them on: plan §3 requires a
+/// committed ledger row before any paid request, and without the ledger
+/// there is no way to write one.
+async fn live_paid_not_served(matched: MatchedPath) -> Response {
+    proxy_error(
+        StatusCode::FORBIDDEN,
+        "endpoint_not_allowed",
+        &format!(
+            "endpoint {} is configured, but live paid calls are served only \
+             when the ledger is active; use /sandbox{} at no cost",
+            matched.as_str(),
+            matched.as_str()
+        ),
+    )
+}
+
+async fn free_call_live(
+    State(state): State<AppState>,
+    matched: MatchedPath,
+    headers: HeaderMap,
+) -> Response {
+    // The registered route for the live host is the upstream path itself.
+    free_call(state, matched.as_str().to_string(), HostKind::Live, headers).await
+}
+
+async fn free_call_sandbox(
+    State(state): State<AppState>,
+    matched: MatchedPath,
+    headers: HeaderMap,
+) -> Response {
+    let upstream_path = matched
+        .as_str()
+        .strip_prefix("/sandbox")
+        .expect("sandbox routes always carry the /sandbox prefix")
+        .to_string();
+    free_call(state, upstream_path, HostKind::Sandbox, headers).await
+}
+
+/// Forward a free call and drop `login` from the response. Free calls are
+/// never stored and never write a ledger row (plan §13.1).
+async fn free_call(
+    state: AppState,
+    upstream_path: String,
+    kind: HostKind,
+    headers: HeaderMap,
+) -> Response {
+    let project = match basic_username(&headers) {
+        Some(name) => name,
+        None => {
+            return proxy_error(
+                StatusCode::UNAUTHORIZED,
+                "project_required",
+                "send the project name as the Basic username",
+            );
+        }
+    };
+    if let Err(message) = request::validate_project(&project) {
+        return proxy_error(StatusCode::BAD_REQUEST, "invalid_project", &message);
+    }
+
+    match state.upstream.call_free(kind, &upstream_path).await {
+        Ok(reply) => {
+            let body = remove_login_field(&reply.body);
+            json_body(
+                StatusCode::from_u16(reply.http_status).unwrap_or(StatusCode::BAD_GATEWAY),
+                body,
+                [],
+            )
+        }
+        Err(e) => upstream_error_response(&e),
+    }
 }
 
 async fn sandbox_call(
@@ -174,6 +271,41 @@ async fn sandbox_call(
     }
 }
 
+/// Remove every `login` field from a JSON body (plan §13.1: user_data is
+/// returned with `login` removed). A body that is not JSON passes through
+/// unchanged; when nothing is removed the original bytes are returned so
+/// responses stay byte-exact.
+fn remove_login_field(body: &[u8]) -> Bytes {
+    let mut value: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return Bytes::copy_from_slice(body),
+    };
+    if remove_login(&mut value) {
+        match serde_json::to_vec(&value) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(_) => Bytes::copy_from_slice(body),
+        }
+    } else {
+        Bytes::copy_from_slice(body)
+    }
+}
+
+fn remove_login(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut removed = map.remove("login").is_some();
+            for item in map.values_mut() {
+                removed |= remove_login(item);
+            }
+            removed
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |any, item| remove_login(item) | any),
+        _ => false,
+    }
+}
+
 fn content_length(headers: &HeaderMap) -> Option<usize> {
     headers
         .get(header::CONTENT_LENGTH)?
@@ -217,17 +349,17 @@ fn upstream_error_response(err: &UpstreamError) -> Response {
         UpstreamError::Connect(_) => proxy_error(
             StatusCode::BAD_GATEWAY,
             "upstream_unreachable",
-            "the sandbox could not be reached",
+            "the upstream host could not be reached",
         ),
         UpstreamError::Timeout(_) => proxy_error(
             StatusCode::GATEWAY_TIMEOUT,
             "upstream_timeout",
-            "the sandbox did not answer in time",
+            "the upstream host did not answer in time",
         ),
         UpstreamError::Other(_) => proxy_error(
             StatusCode::BAD_GATEWAY,
             "upstream_unreachable",
-            "the sandbox call failed",
+            "the upstream call failed",
         ),
     }
 }
@@ -263,4 +395,27 @@ fn json_body<const N: usize>(
         }
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_is_removed_wherever_it_appears() {
+        let body = br#"{"status_code":20000,"cost":0,"login":"user@example.invalid","money":{"balance":5000},"price":{"serp":0.002},"tasks":[{"login":"nested"}]}"#;
+        let cleaned = remove_login_field(body);
+        let text = String::from_utf8(cleaned.to_vec()).expect("utf8");
+        assert!(!text.contains("login"), "login must be gone: {text}");
+        assert!(text.contains("balance"), "the rest of the body stays");
+        assert!(text.contains("serp"), "nested numbers stay");
+    }
+
+    #[test]
+    fn a_body_without_login_is_returned_byte_for_byte() {
+        let body = br#"{"status_code":20000,"cost":0}"#;
+        assert_eq!(remove_login_field(body), Bytes::from_static(body));
+        // Non-JSON bodies pass through untouched.
+        assert_eq!(remove_login_field(b"oops"), Bytes::from_static(b"oops"));
+    }
 }

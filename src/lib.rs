@@ -7,6 +7,7 @@ pub mod backup;
 pub mod config;
 pub mod http;
 pub mod ledger;
+pub mod money;
 pub mod reconcile;
 pub mod request;
 pub mod store;

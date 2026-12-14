@@ -1,23 +1,63 @@
 //! Load and validate TOML configuration; reject unknown keys (plan §6.1, §13.1).
 //!
 //! Precedence: built-in defaults, then the TOML file given with `--config`,
-//! then `DFS_*` environment variables. Explicit command-line flags override
-//! everything. Invalid configuration stops startup with the key name.
+//! then `DFS_*` environment variables, then explicit command-line flags.
+//! Invalid configuration stops startup with the key name.
+//!
+//! The first endpoint list is §13.1's: seven paid endpoints ($0.15 unless
+//! noted) and the free `appendix/user_data`, which is never stored. Paid
+//! endpoints have a maximum cost; the proxy refuses to spend more than it
+//! on one call. Money parsing lives in [`crate::money`].
+
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
+
+use crate::money::MicroUsd;
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
 pub const DEFAULT_REUSE_DAYS: u64 = 30;
 pub const DEFAULT_SANDBOX_BASE: &str = "https://sandbox.dataforseo.com";
+/// The live API host. Fixed in production (plan §11); overridable so tests
+/// can point both upstream hosts at a local fake.
+pub const DEFAULT_LIVE_BASE: &str = "https://api.dataforseo.com";
+pub const DEFAULT_ACCOUNT_MONTHLY_USD: &str = "50";
+pub const DEFAULT_PROJECT_MONTHLY_USD: &str = "10";
 
-/// Plan §13.1: the first endpoint list. Phase 0 carries the SERP organic
-/// live advanced endpoint only; later beads add the remaining endpoints
-/// from the plan together with their own behavior.
+/// Plan §13.1: the first endpoint list, all with a 30-day reuse window.
+/// Paid, $0.15 unless noted; `appendix/user_data` is free and never stored.
 fn default_endpoints() -> Vec<EndpointSettings> {
-    vec![EndpointSettings {
-        path: "/v3/serp/google/organic/live/advanced".to_string(),
-        max_cost_usd: "0.05".to_string(),
-    }]
+    let paid: &[(&str, &str)] = &[
+        ("/v3/serp/google/organic/live/advanced", "0.05"),
+        ("/v3/keywords_data/google_ads/search_volume/live", "0.15"),
+        ("/v3/dataforseo_labs/google/keyword_ideas/live", "0.15"),
+        (
+            "/v3/dataforseo_labs/google/keyword_suggestions/live",
+            "0.15",
+        ),
+        ("/v3/dataforseo_labs/google/keyword_overview/live", "0.15"),
+        ("/v3/dataforseo_labs/google/ranked_keywords/live", "0.15"),
+        (
+            "/v3/dataforseo_labs/google/bulk_traffic_estimation/live",
+            "0.15",
+        ),
+        (
+            "/v3/dataforseo_labs/google/domain_rank_overview/live",
+            "0.15",
+        ),
+    ];
+    let mut list: Vec<EndpointSettings> = paid
+        .iter()
+        .map(|(path, max_cost)| EndpointSettings {
+            path: (*path).to_string(),
+            max_cost_usd: (*max_cost).to_string(),
+        })
+        .collect();
+    list.push(EndpointSettings {
+        path: "/v3/appendix/user_data".to_string(),
+        max_cost_usd: "0".to_string(),
+    });
+    list
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +65,8 @@ fn default_endpoints() -> Vec<EndpointSettings> {
 pub struct Settings {
     #[serde(default = "default_server")]
     pub server: ServerSettings,
+    #[serde(default = "default_budget")]
+    pub budget: BudgetSettings,
     #[serde(default = "default_reuse")]
     pub reuse: ReuseSettings,
     #[serde(default = "default_upstream")]
@@ -50,6 +92,59 @@ fn default_server() -> ServerSettings {
     }
 }
 
+/// Monthly budgets (plan §13.1). Amounts are decimal strings so no editor
+/// or parser can turn them into floats; they are parsed into integer
+/// micro-dollars by [`crate::money`]. `projects` holds overrides per
+/// caller-declared project name; every other name uses the default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetSettings {
+    #[serde(default = "default_account_monthly")]
+    pub account_monthly_usd: String,
+    #[serde(default = "default_project_monthly")]
+    pub project_monthly_usd: String,
+    #[serde(default)]
+    pub projects: BTreeMap<String, String>,
+}
+
+fn default_account_monthly() -> String {
+    DEFAULT_ACCOUNT_MONTHLY_USD.to_string()
+}
+
+fn default_project_monthly() -> String {
+    DEFAULT_PROJECT_MONTHLY_USD.to_string()
+}
+
+fn default_budget() -> BudgetSettings {
+    BudgetSettings {
+        account_monthly_usd: default_account_monthly(),
+        project_monthly_usd: default_project_monthly(),
+        projects: BTreeMap::new(),
+    }
+}
+
+impl BudgetSettings {
+    /// The account-wide monthly budget.
+    pub fn account(&self) -> Result<MicroUsd, crate::money::MoneyError> {
+        MicroUsd::from_config_decimal(&self.account_monthly_usd)
+    }
+
+    /// The monthly budget for a project: its override, or the default.
+    /// `external` has no budget entry; spend under that name belongs to the
+    /// account budget only (plan §6.2).
+    pub fn for_project(&self, name: &str) -> Result<MicroUsd, crate::money::MoneyError> {
+        match self.projects.get(name) {
+            Some(text) => MicroUsd::from_config_decimal(text),
+            None => self.default_project(),
+        }
+    }
+
+    /// The default project budget.
+    pub fn default_project(&self) -> Result<MicroUsd, crate::money::MoneyError> {
+        MicroUsd::from_config_decimal(&self.project_monthly_usd)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReuseSettings {
@@ -72,39 +167,58 @@ fn default_reuse() -> ReuseSettings {
 pub struct UpstreamSettings {
     #[serde(default = "default_sandbox_base")]
     pub sandbox_base: String,
+    #[serde(default = "default_live_base")]
+    pub live_base: String,
 }
 
 fn default_sandbox_base() -> String {
     DEFAULT_SANDBOX_BASE.to_string()
 }
 
+fn default_live_base() -> String {
+    DEFAULT_LIVE_BASE.to_string()
+}
+
 fn default_upstream() -> UpstreamSettings {
     UpstreamSettings {
         sandbox_base: default_sandbox_base(),
+        live_base: default_live_base(),
     }
 }
 
+/// One `[[endpoint]]` entry. `max_cost_usd` is a decimal string, validated
+/// into integer micro-dollars by [`EndpointSettings::max_cost`]; `"0"` marks
+/// a free endpoint, which is never a paid request (plan §4).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointSettings {
     pub path: String,
-    /// A decimal string, validated here; converted to integer micro-dollars
-    /// by the budget work (plan §6.4). Not read by Phase 0.
+    /// A decimal string like `"0.05"`. `"0"` marks the endpoint free.
     pub max_cost_usd: String,
+}
+
+impl EndpointSettings {
+    /// The maximum cost of one call to this endpoint, in micro-dollars.
+    pub fn max_cost(&self) -> Result<MicroUsd, crate::money::MoneyError> {
+        MicroUsd::from_config_decimal(&self.max_cost_usd)
+    }
+}
+
+/// One endpoint as the HTTP layer consumes it: exact path plus the parsed
+/// maximum cost.
+#[derive(Debug, Clone)]
+pub struct EndpointRoute {
+    pub path: String,
+    pub max_cost: MicroUsd,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            server: ServerSettings {
-                bind: default_bind(),
-            },
-            reuse: ReuseSettings {
-                default_days: default_reuse_days(),
-            },
-            upstream: UpstreamSettings {
-                sandbox_base: default_sandbox_base(),
-            },
+            server: default_server(),
+            budget: default_budget(),
+            reuse: default_reuse(),
+            upstream: default_upstream(),
             endpoint: default_endpoints(),
         }
     }
@@ -119,16 +233,32 @@ impl Settings {
     }
 
     /// `DFS_*` environment overrides (plan §13.1: defaults < TOML < env).
-    pub fn apply_env_overrides(&mut self, env: &impl EnvSource) {
-        if let Some(bind) = env.get("DFS_BIND") {
-            self.server.bind = bind;
-        }
-        if let Some(days) = env.get("DFS_REUSE_DAYS") {
-            match days.parse::<u64>() {
-                Ok(d) => self.reuse.default_days = d,
-                Err(_) => eprintln!("warning: DFS_REUSE_DAYS={days:?} is not a number; ignored"),
+    /// An invalid value is a configuration error naming the key, because
+    /// invalid configuration must stop startup (§13.1).
+    pub fn apply_env_overrides(&mut self, env: &impl EnvSource) -> Result<(), ConfigError> {
+        let set = |key: &str, target: &mut String| -> Result<(), ConfigError> {
+            if let Some(value) = env.get(key) {
+                *target = value;
             }
+            Ok(())
+        };
+        set("DFS_BIND", &mut self.server.bind)?;
+        set("DFS_SANDBOX_BASE", &mut self.upstream.sandbox_base)?;
+        set("DFS_LIVE_BASE", &mut self.upstream.live_base)?;
+        set(
+            "DFS_ACCOUNT_MONTHLY_USD",
+            &mut self.budget.account_monthly_usd,
+        )?;
+        set(
+            "DFS_PROJECT_MONTHLY_USD",
+            &mut self.budget.project_monthly_usd,
+        )?;
+        if let Some(days) = env.get("DFS_REUSE_DAYS") {
+            self.reuse.default_days = days.parse::<u64>().map_err(|_| {
+                ConfigError(format!("DFS_REUSE_DAYS={days:?} is not a whole number"))
+            })?;
         }
+        Ok(())
     }
 
     /// Structural validation; the message names the offending key (§13.1).
@@ -136,28 +266,45 @@ impl Settings {
         if self.server.bind.is_empty() {
             return Err(ConfigError("server.bind must not be empty".to_string()));
         }
-        if self.upstream.sandbox_base != DEFAULT_SANDBOX_BASE
-            && !self.upstream.sandbox_base.starts_with("https://")
-            && !self.upstream.sandbox_base.starts_with("http://")
-        {
+        for (key, base) in [
+            ("upstream.sandbox_base", &self.upstream.sandbox_base),
+            ("upstream.live_base", &self.upstream.live_base),
+        ] {
+            if !base.starts_with("https://") && !base.starts_with("http://") {
+                return Err(ConfigError(format!("{key} must be an http(s) URL")));
+            }
+        }
+        self.budget
+            .account()
+            .map_err(|e| ConfigError(format!("budget.account_monthly_usd {e}")))?;
+        self.budget
+            .default_project()
+            .map_err(|e| ConfigError(format!("budget.project_monthly_usd {e}")))?;
+        for (name, amount) in &self.budget.projects {
+            crate::request::validate_project(name).map_err(|e| {
+                ConfigError(format!(
+                    "budget.projects.{name:?} is not a valid project name: {e}"
+                ))
+            })?;
+            MicroUsd::from_config_decimal(amount)
+                .map_err(|e| ConfigError(format!("budget.projects.{name:?} amount {e}")))?;
+        }
+        if self.endpoint.is_empty() {
             return Err(ConfigError(
-                "upstream.sandbox_base must be an http(s) URL".to_string(),
+                "at least one [[endpoint]] entry is required".to_string(),
             ));
         }
         let mut seen = std::collections::HashSet::new();
         for ep in &self.endpoint {
-            if !ep.path.starts_with("/v3/") {
+            if !is_plain_v3_path(&ep.path) {
                 return Err(ConfigError(format!(
-                    "endpoint.path must start with /v3/, got {:?}",
+                    "endpoint.path {:?} is not a plain /v3/ path of lowercase \
+                     letters, digits and / _ . -",
                     ep.path
                 )));
             }
-            if let Err(msg) = validate_max_cost(&ep.max_cost_usd) {
-                return Err(ConfigError(format!(
-                    "endpoint {} max_cost_usd is invalid: {msg}",
-                    ep.path
-                )));
-            }
+            ep.max_cost()
+                .map_err(|e| ConfigError(format!("endpoint {} max_cost_usd {e}", ep.path)))?;
             if !seen.insert(ep.path.clone()) {
                 return Err(ConfigError(format!(
                     "endpoint.path {:?} is listed twice",
@@ -172,27 +319,40 @@ impl Settings {
     pub fn endpoint_paths(&self) -> Vec<String> {
         self.endpoint.iter().map(|e| e.path.clone()).collect()
     }
+
+    /// Every endpoint as an exact-match route with its parsed maximum cost.
+    /// Call this only after [`Settings::validate`]; it re-parses and reports
+    /// the key name on failure.
+    pub fn endpoint_routes(&self) -> Result<Vec<EndpointRoute>, ConfigError> {
+        self.endpoint
+            .iter()
+            .map(|ep| {
+                let max_cost = ep
+                    .max_cost()
+                    .map_err(|e| ConfigError(format!("endpoint {} max_cost_usd {e}", ep.path)))?;
+                Ok(EndpointRoute {
+                    path: ep.path.clone(),
+                    max_cost,
+                })
+            })
+            .collect()
+    }
 }
 
-/// Decimal dollar amounts in configuration: `0.05`, `1`, `12.25`. Money
-/// math stays integer micro-dollars elsewhere (plan §6.4, AGENTS.md rule 5).
-pub fn validate_max_cost(text: &str) -> Result<(), String> {
-    let ok = !text.is_empty()
-        && text
-            .split_once('.')
-            .map(|(int, frac)| {
-                !int.is_empty()
-                    && int.bytes().all(|b| b.is_ascii_digit())
-                    && !frac.is_empty()
-                    && frac.bytes().all(|b| b.is_ascii_digit())
-                    && frac.len() <= 6
-            })
-            .unwrap_or_else(|| text.bytes().all(|b| b.is_ascii_digit()));
-    if ok {
-        Ok(())
-    } else {
-        Err("expected a decimal like 0.05".to_string())
+/// A path that can only ever be matched exactly: lowercase letters, digits
+/// and the separators DataForSEO uses, with no dot segments, doubled
+/// slashes, query or fragment. This keeps a misconfigured route from
+/// weakening the exact-match guarantee (plan §3, §11).
+fn is_plain_v3_path(path: &str) -> bool {
+    if !path.starts_with("/v3/") || path.ends_with('/') {
+        return false;
     }
+    if path.contains("..") || path.contains("//") {
+        return false;
+    }
+    path.bytes()
+        .skip(1)
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'/' | b'_' | b'.' | b'-'))
 }
 
 /// Anything that reads environment variables, so tests can inject a map.
@@ -234,15 +394,62 @@ mod tests {
     }
 
     #[test]
-    fn defaults_carry_the_phase0_endpoint() {
+    fn defaults_carry_the_first_endpoint_list() {
         let s = Settings::default();
         s.validate().expect("defaults are valid");
+        let paths = s.endpoint_paths();
         assert_eq!(
-            s.endpoint_paths(),
-            vec!["/v3/serp/google/organic/live/advanced"]
+            paths.len(),
+            9,
+            "plan §13.1: eight paid endpoints plus user_data"
         );
+        assert_eq!(
+            paths[0], "/v3/serp/google/organic/live/advanced",
+            "the SERP endpoint is first, at $0.05"
+        );
+        assert!(paths.contains(&"/v3/keywords_data/google_ads/search_volume/live".to_string()));
+        for lab in [
+            "/v3/dataforseo_labs/google/keyword_ideas/live",
+            "/v3/dataforseo_labs/google/keyword_suggestions/live",
+            "/v3/dataforseo_labs/google/keyword_overview/live",
+            "/v3/dataforseo_labs/google/ranked_keywords/live",
+            "/v3/dataforseo_labs/google/bulk_traffic_estimation/live",
+            "/v3/dataforseo_labs/google/domain_rank_overview/live",
+        ] {
+            assert!(paths.contains(&lab.to_string()), "{lab} is in the list");
+        }
+        assert!(paths.contains(&"/v3/appendix/user_data".to_string()));
         assert_eq!(s.reuse.default_days, 30);
         assert_eq!(s.server.bind, DEFAULT_BIND);
+        assert_eq!(
+            s.budget.account().expect("account budget").as_micro(),
+            50_000_000
+        );
+        assert_eq!(
+            s.budget
+                .default_project()
+                .expect("project budget")
+                .as_micro(),
+            10_000_000
+        );
+    }
+
+    #[test]
+    fn paid_endpoints_cost_more_than_free_ones() {
+        let routes = Settings::default()
+            .endpoint_routes()
+            .expect("defaults parse");
+        let serp = routes
+            .iter()
+            .find(|r| r.path == "/v3/serp/google/organic/live/advanced")
+            .expect("serp endpoint");
+        assert_eq!(serp.max_cost.as_micro(), 50_000);
+        assert!(serp.max_cost.is_paid());
+        let free = routes
+            .iter()
+            .find(|r| r.path == "/v3/appendix/user_data")
+            .expect("user_data endpoint");
+        assert!(!free.max_cost.is_paid(), "user_data is free");
     }
 
     #[test]
@@ -253,13 +460,35 @@ mod tests {
     }
 
     #[test]
+    fn unknown_nested_keys_are_rejected_with_the_key_name() {
+        let err = Settings::from_toml("[budget]\naccount_monthly_usd = \"5\"\nwhoops = 1\n")
+            .expect_err("nested unknown key must fail");
+        assert!(format!("{err}").contains("whoops"), "message: {err}");
+        let err = Settings::from_toml("[reuse]\ndefault_days = 7\nwindays = 3\n")
+            .expect_err("nested unknown key must fail");
+        assert!(format!("{err}").contains("windays"), "message: {err}");
+    }
+
+    #[test]
     fn file_overrides_defaults() {
         let s = Settings::from_toml("[reuse]\ndefault_days = 7\n").expect("parses");
         assert_eq!(s.reuse.default_days, 7);
         assert_eq!(
             s.endpoint_paths().len(),
-            1,
+            9,
             "endpoint defaults survive a partial file"
+        );
+    }
+
+    #[test]
+    fn a_toml_endpoint_list_replaces_the_defaults() {
+        let s = Settings::from_toml(
+            "[[endpoint]]\npath = \"/v3/serp/google/organic/live/advanced\"\nmax_cost_usd = \"0.05\"\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            s.endpoint_paths(),
+            vec!["/v3/serp/google/organic/live/advanced"]
         );
     }
 
@@ -269,8 +498,48 @@ mod tests {
         let mut env = FakeEnv::default();
         env.0
             .insert("DFS_BIND".to_string(), "127.0.0.1:9999".to_string());
-        s.apply_env_overrides(&env);
+        s.apply_env_overrides(&env).expect("env is valid");
         assert_eq!(s.server.bind, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn env_overrides_reach_every_section() {
+        let mut s = Settings::default();
+        let mut env = FakeEnv::default();
+        for (key, value) in [
+            ("DFS_BIND", "127.0.0.1:7000"),
+            ("DFS_SANDBOX_BASE", "http://127.0.0.1:9001"),
+            ("DFS_LIVE_BASE", "http://127.0.0.1:9002"),
+            ("DFS_ACCOUNT_MONTHLY_USD", "25"),
+            ("DFS_PROJECT_MONTHLY_USD", "5"),
+            ("DFS_REUSE_DAYS", "3"),
+        ] {
+            env.0.insert(key.to_string(), value.to_string());
+        }
+        s.apply_env_overrides(&env).expect("env is valid");
+        assert_eq!(s.server.bind, "127.0.0.1:7000");
+        assert_eq!(s.upstream.sandbox_base, "http://127.0.0.1:9001");
+        assert_eq!(s.upstream.live_base, "http://127.0.0.1:9002");
+        assert_eq!(s.budget.account_monthly_usd, "25");
+        assert_eq!(s.budget.project_monthly_usd, "5");
+        assert_eq!(s.reuse.default_days, 3);
+        s.validate().expect("overrides are valid");
+        assert_eq!(s.budget.account().expect("parses").as_micro(), 25_000_000);
+    }
+
+    #[test]
+    fn invalid_env_overrides_stop_startup_with_the_key_name() {
+        let mut s = Settings::default();
+        let mut env = FakeEnv::default();
+        env.0
+            .insert("DFS_REUSE_DAYS".to_string(), "soon".to_string());
+        let err = s
+            .apply_env_overrides(&env)
+            .expect_err("invalid env value must fail");
+        assert!(
+            format!("{err}").contains("DFS_REUSE_DAYS"),
+            "message: {err}"
+        );
     }
 
     #[test]
@@ -282,6 +551,28 @@ mod tests {
     }
 
     #[test]
+    fn validation_rejects_paths_that_weaken_exact_matching() {
+        for path in [
+            "/v3/../etc/passwd",
+            "/v3/serp//google/organic/live/advanced",
+            "/v3/serp/google/organic/live/advanced/",
+            "/v3/serp/google/organic/live/advanced?x=1",
+            "/v3/serp/google/organic/live/advanced#frag",
+            "/v3/serp/google/organic/live/advanced%00",
+            "/v3/serp/google/organic/LIVE/advanced",
+            "/v3/serp/google/organic/live/advanced ",
+        ] {
+            let mut s = Settings::default();
+            s.endpoint[0].path = path.to_string();
+            let err = s.validate().expect_err("unsafe path must fail");
+            assert!(
+                format!("{err}").contains("endpoint.path"),
+                "path {path:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn duplicate_endpoints_are_rejected() {
         let mut s = Settings::default();
         s.endpoint.push(s.endpoint[0].clone());
@@ -289,14 +580,98 @@ mod tests {
     }
 
     #[test]
-    fn max_cost_is_a_plain_decimal() {
-        assert!(validate_max_cost("0.05").is_ok());
-        assert!(validate_max_cost("50").is_ok());
-        assert!(validate_max_cost("0.000001").is_ok());
-        assert!(validate_max_cost("").is_err());
-        assert!(validate_max_cost(".5").is_err());
-        assert!(validate_max_cost("0.0000001").is_err()); // finer than micro-dollars
-        assert!(validate_max_cost("-1").is_err());
-        assert!(validate_max_cost("1e-2").is_err());
+    fn an_empty_endpoint_list_is_rejected() {
+        let mut s = Settings::default();
+        s.endpoint.clear();
+        let err = s.validate().expect_err("empty list must fail");
+        assert!(format!("{err}").contains("[[endpoint]]"), "message: {err}");
+    }
+
+    #[test]
+    fn budget_amounts_are_validated_with_the_key_name() {
+        let s = Settings::from_toml(
+            "[budget]\naccount_monthly_usd = \"fifty\"\nproject_monthly_usd = \"10\"\n",
+        )
+        .expect("parses");
+        let err = s.validate().expect_err("bad account budget must fail");
+        assert!(
+            format!("{err}").contains("budget.account_monthly_usd"),
+            "message: {err}"
+        );
+
+        let s = Settings::from_toml("[budget.projects]\n\"Example Project\" = \"25\"\n")
+            .expect("parses");
+        let err = s.validate().expect_err("bad project name must fail");
+        assert!(
+            format!("{err}").contains("budget.projects"),
+            "message: {err}"
+        );
+
+        let s = Settings::from_toml("[budget.projects]\n\"external\" = \"25\"\n").expect("parses");
+        let err = s.validate().expect_err("reserved name must fail");
+        assert!(
+            format!("{err}").contains("budget.projects"),
+            "message: {err}"
+        );
+
+        let s = Settings::from_toml("[budget.projects]\nexample-project = \"0.0000001\"\n")
+            .expect("parses");
+        let err = s.validate().expect_err("finer-than-micro budget must fail");
+        assert!(
+            format!("{err}").contains("example-project"),
+            "message: {err}"
+        );
+    }
+
+    #[test]
+    fn project_budget_overrides_are_used_and_defaults_kept() {
+        let s = Settings::from_toml(
+            "[budget]\nproject_monthly_usd = \"10\"\n[budget.projects]\nexample-project = \"25\"\n",
+        )
+        .expect("parses");
+        s.validate().expect("valid");
+        assert_eq!(
+            s.budget
+                .for_project("example-project")
+                .expect("parses")
+                .as_micro(),
+            25_000_000
+        );
+        assert_eq!(
+            s.budget
+                .for_project("other-project")
+                .expect("parses")
+                .as_micro(),
+            10_000_000
+        );
+    }
+
+    #[test]
+    fn endpoint_max_cost_is_a_plain_decimal() {
+        let mut s = Settings::default();
+        s.endpoint[0].max_cost_usd = "1e-2".to_string();
+        let err = s.validate().expect_err("exponent must fail");
+        assert!(format!("{err}").contains("max_cost_usd"), "message: {err}");
+
+        let mut s = Settings::default();
+        s.endpoint[0].max_cost_usd = "0.0000001".to_string();
+        let err = s.validate().expect_err("sub-micro cost must fail");
+        assert!(format!("{err}").contains("max_cost_usd"), "message: {err}");
+
+        let mut s = Settings::default();
+        s.endpoint[0].max_cost_usd = "0".to_string();
+        s.validate().expect("free endpoints are valid");
+        assert!(!s.endpoint_routes().expect("routes")[0].max_cost.is_paid());
+    }
+
+    #[test]
+    fn endpoint_routes_parse_after_validation() {
+        let s = Settings::default();
+        s.validate().expect("valid");
+        let routes = s.endpoint_routes().expect("routes");
+        assert_eq!(routes.len(), s.endpoint.len());
+        for route in &routes {
+            assert!(route.path.starts_with("/v3/"));
+        }
     }
 }

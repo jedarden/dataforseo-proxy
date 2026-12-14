@@ -7,5 +7,6 @@ Decisions, reviews and operating notes for this application.
 | [constraints.md](constraints.md) | Rules that come from the environment rather than the design |
 | [phase0-skeleton.md](phase0-skeleton.md) | What the walking skeleton builds, refuses to build, and how it is proven |
 | [plan-review-2026-12-14.md](plan-review-2026-12-14.md) | Review of the first plan and the decisions it forced |
+| [config-and-validation.md](config-and-validation.md) | Configuration surface, the first endpoint list, exact-match routing, and the money type |
 
 Added as the work lands: `live-verification.md`, `rotate-credentials.md`.

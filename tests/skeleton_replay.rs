@@ -148,6 +148,7 @@ async fn failed_upstream_task_is_stored_but_never_reused() {
 
     let mut settings = dataforseo_proxy::config::Settings::default();
     settings.upstream.sandbox_base = format!("http://{addr}");
+    settings.upstream.live_base = format!("http://{addr}");
     let store_dir = tempfile::tempdir().expect("tempdir");
     let store = dataforseo_proxy::store::Store::open(
         &store_dir.path().join("test.db"),
@@ -158,10 +159,11 @@ async fn failed_upstream_task_is_stored_but_never_reused() {
         store,
         upstream: dataforseo_proxy::upstream::Upstream::new(
             settings.upstream.sandbox_base.clone(),
+            settings.upstream.live_base.clone(),
             Some(common::credential()),
         )
         .expect("build upstream"),
-        endpoints: std::sync::Arc::new(settings.endpoint_paths()),
+        endpoints: common::endpoint_routes(&settings),
     };
     let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

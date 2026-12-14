@@ -11,7 +11,14 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 
 ## Status
 
-**Phase 0 walking skeleton is in.** One sandbox endpoint — `POST /sandbox/v3/serp/google/organic/live/advanced` — accepts a task, forwards it to DataForSEO's sandbox with the injected credential, stores the exact response body in SQLite, and replays the stored body when the same request comes again (`X-DFS-Cache: miss` then `hit`). Budgets, the ledger, reconciliation, backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
+**The walking skeleton plus configuration and request validation are in.**
+
+- The configured endpoint list (§13.1 of [the plan](docs/plan/plan.md)) is registered as exact-match routes: `POST /sandbox/v3/<endpoint>` forwards to the sandbox at no cost, stores the exact response body in SQLite, and replays it when the same request comes again (`X-DFS-Cache: miss` then `hit`). `GET /v3/appendix/user_data` (and its `/sandbox` twin) is forwarded with `login` removed and never stored.
+- Live paid routes (`POST /v3/<endpoint>`) are registered but refuse until the ledger lands — the plan forbids a paid request without a committed reservation, so this build has no code path that makes one.
+- Configuration is TOML (`deploy/example/config.toml`) with `DFS_*` overrides; unknown keys and invalid values stop startup with the key name. `check-config` prints the effective configuration.
+- Money is integer micro-dollars parsed from the JSON number's text and rounded up (plan §6.4).
+
+Budgets, the ledger, reconciliation, backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
 
 ### Try it
 

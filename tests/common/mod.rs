@@ -49,15 +49,17 @@ pub struct FakeUpstream {
     pub seen_bodies: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-/// Spawn a fake sandbox that answers every POST with a synthetic 20000
-/// reply, with a unique task id per call, and counts the calls it sees.
+/// Spawn a fake DataForSEO that answers the SERP POST with a synthetic
+/// 20000 reply (unique task id per call) and serves the free
+/// `appendix/user_data` GET with a synthetic body that carries a `login`
+/// field, counting every call it sees.
 pub async fn fake_upstream() -> FakeUpstream {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let handler_calls = calls.clone();
     let handler_bodies = seen_bodies.clone();
-    let app = Router::new().route(
+    let serp = Router::new().route(
         "/v3/serp/google/organic/live/advanced",
         post(move |body: Bytes| {
             let calls = handler_calls.clone();
@@ -72,10 +74,33 @@ pub async fn fake_upstream() -> FakeUpstream {
             }
         }),
     );
+
+    let user_calls = calls.clone();
+    let user_data = Router::new().route(
+        "/v3/appendix/user_data",
+        axum::routing::get(move || {
+            let calls = user_calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                // Synthetic user_data: balance and prices, with a login
+                // field the proxy must remove (plan §13.1).
+                axum::Json(json!({
+                    "status_code": 20000,
+                    "status_message": "Ok.",
+                    "cost": 0,
+                    "login": "test-login@example.invalid",
+                    "money": {"balance": 5000.0, "limits": {}},
+                    "price": {"serp_google_organic_live_advanced": 0.002}
+                }))
+            }
+        }),
+    );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind fake upstream");
     let addr = listener.local_addr().expect("fake upstream addr");
+    let app = serp.merge(user_data);
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -93,14 +118,28 @@ pub struct TestApp {
     pub store_dir: tempfile::TempDir,
 }
 
-/// Spawn the real application server against `fake`, with a fresh store.
-pub async fn spawn_app(fake: &FakeUpstream) -> TestApp {
-    let settings = Settings {
+/// Settings pointed at `fake` for both upstream hosts.
+pub fn fake_settings(fake: &FakeUpstream) -> Settings {
+    Settings {
         upstream: UpstreamSettings {
             sandbox_base: format!("http://{}", fake.addr),
+            live_base: format!("http://{}", fake.addr),
         },
         ..Settings::default()
-    };
+    }
+}
+
+/// The endpoint routes a validated settings object produces.
+pub fn endpoint_routes(settings: &Settings) -> Arc<Vec<dataforseo_proxy::config::EndpointRoute>> {
+    settings
+        .endpoint_routes()
+        .expect("test settings always validate")
+        .into()
+}
+
+/// Spawn the real application server against `fake`, with a fresh store.
+pub async fn spawn_app(fake: &FakeUpstream) -> TestApp {
+    let settings = fake_settings(fake);
     let store_dir = tempfile::tempdir().expect("temp dir for store");
     let store = Store::open(
         &store_dir.path().join("test.db"),
@@ -109,9 +148,13 @@ pub async fn spawn_app(fake: &FakeUpstream) -> TestApp {
     .expect("open store");
     let state = AppState {
         store,
-        upstream: Upstream::new(settings.upstream.sandbox_base.clone(), Some(credential()))
-            .expect("build upstream"),
-        endpoints: Arc::new(settings.endpoint_paths()),
+        upstream: Upstream::new(
+            settings.upstream.sandbox_base.clone(),
+            settings.upstream.live_base.clone(),
+            Some(credential()),
+        )
+        .expect("build upstream"),
+        endpoints: endpoint_routes(&settings),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -164,6 +207,23 @@ pub async fn post_raw(addr: SocketAddr, path: &str, body: Vec<u8>) -> reqwest::R
         .expect("test request")
 }
 
+/// GET with the example-project Basic username.
+pub async fn get_json(addr: SocketAddr, path: &str) -> reqwest::Response {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("test client");
+    client
+        .get(format!("http://{addr}{path}"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            "Basic ZXhhbXBsZS1wcm9qZWN0Og==",
+        ) // example-project:
+        .send()
+        .await
+        .expect("test request")
+}
+
 pub fn cache_header(response: &reqwest::Response) -> String {
     response
         .headers()
@@ -178,6 +238,30 @@ pub fn proxy_error_code(response: &reqwest::Response) -> Value {
         .get("X-DFS-Proxy-Error")
         .map(|v| json!(v.to_str().expect("header is ascii")))
         .unwrap_or_else(|| json!(null))
+}
+
+/// The §14.4 error body, parsed.
+pub async fn proxy_error_body(response: reqwest::Response) -> Value {
+    let bytes = response.bytes().await.expect("proxy error body");
+    serde_json::from_slice(&bytes).expect("proxy errors are JSON")
+}
+
+/// Any response body, parsed as JSON.
+pub async fn json_body(response: reqwest::Response) -> Value {
+    let bytes = response.bytes().await.expect("response body");
+    serde_json::from_slice(&bytes).expect("body is JSON")
+}
+
+/// Count rows in the store's SQLite file directly, to prove what was (or
+/// was not) stored.
+pub fn stored_row_count(dir: &tempfile::TempDir) -> usize {
+    let connection =
+        rusqlite::Connection::open(dir.path().join("test.db")).expect("open store database");
+    connection
+        .query_row("SELECT COUNT(*) FROM responses", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("count rows") as usize
 }
 
 /// Open the store file a test server wrote, to assert on its rows.

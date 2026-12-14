@@ -1,13 +1,15 @@
 //! Request and endpoint checks at the HTTP surface (plan §8.1, §14.4):
 //! one task required, no callbacks, project rules, the fixed endpoint list,
-//! the 1 MiB body limit, and the credential-missing path.
+//! the 1 MiB body limit, the credential-missing path, the proxy error shape,
+//! and the free `user_data` endpoint.
 
 mod common;
 
 use common::{
-    cache_header, fake_upstream, post_json, post_raw, proxy_error_code, serp_task, spawn_app,
+    cache_header, fake_upstream, get_json, json_body, post_json, post_raw, proxy_error_body,
+    proxy_error_code, serp_task, spawn_app, stored_row_count,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 const PATH: &str = "/sandbox/v3/serp/google/organic/live/advanced";
 
@@ -117,9 +119,11 @@ async fn endpoints_off_the_configuration_are_refused() {
     let app = spawn_app(&fake).await;
 
     for path in [
-        "/v3/serp/google/organic/live/advanced", // live route is not Phase 0
+        // Live paid routes refuse until the ledger turns them on (plan §3).
+        "/v3/serp/google/organic/live/advanced",
+        // Everything else is simply not in the configuration.
         "/sandbox/v3/serp/bing/organic/live/advanced",
-        "/sandbox/v3/keywords_data/google_ads/search_volume/live",
+        "/sandbox/v3/dataforseo_labs/google/nonexistent/live",
         "/sandbox/../etc/passwd",
     ] {
         let response = post_json(app.addr, path, &serp_task(true)).await;
@@ -134,6 +138,198 @@ async fn endpoints_off_the_configuration_are_refused() {
             "path {path}"
         );
     }
+    assert_eq!(
+        fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing reached upstream"
+    );
+}
+
+/// §14.4: every 4xx code this validation layer produces carries the proxy
+/// error body (`error.code`, `error.message`, `retryable: false`) and the
+/// `X-DFS-Proxy-Error` header, so a proxy error is never mistaken for a
+/// DataForSEO one.
+#[tokio::test]
+async fn every_4xx_error_has_the_proxy_shape() {
+    let fake = fake_upstream().await;
+    let app = spawn_app(&fake).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{}{path}", app.addr);
+    let auth = |name: &str| format!("Basic {}", b64(&format!("{name}:ignored")));
+
+    let cases: Vec<(reqwest::RequestBuilder, &str)> = vec![
+        (
+            client
+                .post(url(PATH))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, auth("example-project"))
+                .body("[]".to_string()),
+            "one_task_required",
+        ),
+        (
+            client
+                .post(url(PATH))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, auth("example-project"))
+                .body(
+                    serde_json::to_vec(&json!([{
+                        "keyword": "example keyword",
+                        "postback_url": "https://example.invalid/cb"
+                    }]))
+                    .expect("body"),
+                ),
+            "callback_not_allowed",
+        ),
+        (
+            client
+                .post(url(PATH))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, auth("example-project"))
+                .body("this is not json".to_string()),
+            "invalid_body",
+        ),
+        (
+            client
+                .post(url(PATH))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, auth("External"))
+                .body(serde_json::to_vec(&serp_task(true)).expect("body")),
+            "invalid_project",
+        ),
+        (
+            client
+                .post(url(PATH))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&serp_task(true)).expect("body")),
+            "project_required",
+        ),
+        (
+            client
+                .post(url("/sandbox/v3/serp/bing/organic/live/advanced"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, auth("example-project"))
+                .body(serde_json::to_vec(&serp_task(true)).expect("body")),
+            "endpoint_not_allowed",
+        ),
+        (
+            client
+                .post(url(PATH))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, auth("example-project"))
+                .body(format!("\"{}\"", "x".repeat(1_048_577))),
+            "body_too_large",
+        ),
+    ];
+
+    for (request, expected_code) in cases {
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        assert!(
+            (400..500).contains(&status),
+            "{expected_code}: expected a 4xx, got {status}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("X-DFS-Proxy-Error")
+                .map(|v| v.to_str().expect("ascii").to_string()),
+            Some(expected_code.to_string()),
+            "{expected_code}: header must carry the code"
+        );
+        let body = proxy_error_body(response).await;
+        let error = body
+            .get("error")
+            .expect("every proxy error nests under error");
+        assert_eq!(
+            error.get("code").and_then(Value::as_str),
+            Some(expected_code),
+            "body: {body}"
+        );
+        assert!(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|m| !m.is_empty()),
+            "{expected_code}: message is present, body: {body}"
+        );
+        assert_eq!(
+            error.get("retryable").and_then(Value::as_bool),
+            Some(false),
+            "{expected_code}: 4xx proxy errors are not retryable, body: {body}"
+        );
+    }
+    assert_eq!(
+        fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no refused call reached upstream"
+    );
+}
+
+/// The free endpoint is forwarded against the configured host, comes back
+/// with `login` removed, and is never stored (plan §13.1, EC-14).
+#[tokio::test]
+async fn free_user_data_is_forwarded_without_login_and_not_stored() {
+    let fake = fake_upstream().await;
+    let app = spawn_app(&fake).await;
+
+    let response = get_json(app.addr, "/sandbox/v3/appendix/user_data").await;
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = json_body(response).await;
+    assert!(
+        body.get("login").is_none(),
+        "login must be removed from the response: {body}"
+    );
+    assert!(
+        body.get("money").is_some(),
+        "the rest of the body passes through"
+    );
+    assert!(body.get("price").is_some());
+
+    // The live host serves the same free endpoint.
+    let response = get_json(app.addr, "/v3/appendix/user_data").await;
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = json_body(response).await;
+    assert!(body.get("login").is_none());
+
+    assert_eq!(
+        fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both calls reached upstream"
+    );
+    assert_eq!(
+        stored_row_count(&app.store_dir),
+        0,
+        "free responses are never stored"
+    );
+}
+
+/// A project name is required for free calls too (EC-10 applies to every
+/// call that names a project).
+#[tokio::test]
+async fn free_calls_carry_the_same_project_rules() {
+    let fake = fake_upstream().await;
+    let app = spawn_app(&fake).await;
+
+    let client = reqwest::Client::new();
+    let no_auth = client
+        .get(format!("http://{}/sandbox/v3/appendix/user_data", app.addr))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(no_auth.status().as_u16(), 401);
+    assert_eq!(proxy_error_code(&no_auth), json!("project_required"));
+
+    let bad_name = client
+        .get(format!("http://{}/sandbox/v3/appendix/user_data", app.addr))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Basic {}", b64("external:ignored")),
+        )
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(bad_name.status().as_u16(), 400);
+    assert_eq!(proxy_error_code(&bad_name), json!("invalid_project"));
     assert_eq!(
         fake.calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -175,9 +371,13 @@ async fn missing_credential_stops_upstream_but_keeps_hits() {
     .expect("open store");
     let state = dataforseo_proxy::http::AppState {
         store,
-        upstream: dataforseo_proxy::upstream::Upstream::new(format!("http://{}", fake.addr), None)
-            .expect("build upstream"),
-        endpoints: std::sync::Arc::new(no_credential.endpoint_paths()),
+        upstream: dataforseo_proxy::upstream::Upstream::new(
+            format!("http://{}", fake.addr),
+            format!("http://{}", fake.addr),
+            None,
+        )
+        .expect("build upstream"),
+        endpoints: common::endpoint_routes(&no_credential),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -215,10 +415,11 @@ async fn unreachable_sandbox_maps_to_502() {
         store,
         upstream: dataforseo_proxy::upstream::Upstream::new(
             "http://127.0.0.1:1".to_string(), // nothing listens here
+            "http://127.0.0.1:1".to_string(),
             Some(common::credential()),
         )
         .expect("build upstream"),
-        endpoints: std::sync::Arc::new(settings.endpoint_paths()),
+        endpoints: common::endpoint_routes(&settings),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

@@ -109,7 +109,9 @@ fn load_settings(flags: &Flags) -> Result<Settings, RunError> {
         }
         None => Settings::default(),
     };
-    settings.apply_env_overrides(&config::RealEnv);
+    settings
+        .apply_env_overrides(&config::RealEnv)
+        .map_err(RunError::Config)?;
     if let Some(bind) = &flags.bind {
         settings.server.bind = bind.clone();
     }
@@ -139,9 +141,35 @@ fn run(args: &[String]) -> Result<(), RunError> {
             println!("server.bind = {}", settings.server.bind);
             println!("reuse.default_days = {}", settings.reuse.default_days);
             println!("upstream.sandbox_base = {}", settings.upstream.sandbox_base);
-            println!("endpoints ({}):", settings.endpoint_paths().len());
-            for path in settings.endpoint_paths() {
-                println!("  {path}");
+            println!("upstream.live_base = {}", settings.upstream.live_base);
+            println!(
+                "budget.account_monthly_usd = {}",
+                usd_or_question(&settings.budget.account_monthly_usd)
+            );
+            println!(
+                "budget.project_monthly_usd = {}",
+                usd_or_question(&settings.budget.project_monthly_usd)
+            );
+            if settings.budget.projects.is_empty() {
+                println!("budget.projects: (none)");
+            } else {
+                println!("budget.projects:");
+                for (name, amount) in &settings.budget.projects {
+                    println!("  {name} = {}", usd_or_question(amount));
+                }
+            }
+            println!("endpoints ({}):", settings.endpoint.len());
+            for ep in &settings.endpoint {
+                let kind = match ep.max_cost() {
+                    Ok(cost) if cost.is_paid() => "paid",
+                    Ok(_) => "free",
+                    Err(_) => "invalid",
+                };
+                println!(
+                    "  {} max_cost_usd={} ({kind})",
+                    ep.path,
+                    usd_or_question(&ep.max_cost_usd)
+                );
             }
             // The credential is only checked for readability, never printed.
             println!("DFS_LOGIN_FILE {}", env_file_state("DFS_LOGIN_FILE"));
@@ -150,6 +178,14 @@ fn run(args: &[String]) -> Result<(), RunError> {
         }
         _ => serve(&flags, settings),
     }
+}
+
+/// A configured dollar amount rendered as `0.050000`; `?` when it does not
+/// parse (check-config still reports the value, validation names the key).
+fn usd_or_question(text: &str) -> String {
+    text.parse::<dataforseo_proxy::money::MicroUsd>()
+        .map(|m| m.to_usd_string())
+        .unwrap_or_else(|_| "?".to_string())
 }
 
 /// Readability of a credential file path from the environment, for
@@ -204,16 +240,21 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             }
         };
 
-        let upstream = upstream::Upstream::new(settings.upstream.sandbox_base.clone(), credential)
-            .map_err(|e| RunError::Failed(format!("cannot build upstream client: {e}")))?;
+        let upstream = upstream::Upstream::new(
+            settings.upstream.sandbox_base.clone(),
+            settings.upstream.live_base.clone(),
+            credential,
+        )
+        .map_err(|e| RunError::Failed(format!("cannot build upstream client: {e}")))?;
         let store = store::Store::open(&flags.db, settings.reuse.default_days).map_err(|e| {
             RunError::Failed(format!("cannot open database {}: {e}", flags.db.display()))
         })?;
+        let endpoint_routes = settings.endpoint_routes().map_err(RunError::Config)?;
 
         let state = http::AppState {
             store,
             upstream,
-            endpoints: Arc::new(settings.endpoint_paths()),
+            endpoints: Arc::new(endpoint_routes),
         };
         let listener = tokio::net::TcpListener::bind(&settings.server.bind)
             .await
