@@ -17,6 +17,7 @@ USAGE:
     dataforseo-proxy serve [--config FILE] [--db FILE] [--bind ADDR]
     dataforseo-proxy check-config [--config FILE]
     dataforseo-proxy restore --to PATH [--config FILE]
+    dataforseo-proxy --version
 
 Credential files are named by DFS_LOGIN_FILE and DFS_PASSWORD_FILE (plan §11);
 bucket signing files by DFS_S3_ACCESS_KEY_FILE and DFS_S3_SECRET_KEY_FILE
@@ -123,6 +124,14 @@ fn load_settings(flags: &Flags) -> Result<Settings, RunError> {
 }
 
 fn run(args: &[String]) -> Result<(), RunError> {
+    // `--version` (plan §13.1): the version the image reports must be the
+    // VERSION the image was tagged with, so the Dockerfile compares the two
+    // at build time and the running service reports the same value from
+    // /v1/status.
+    if args.iter().any(|arg| arg == "--version") {
+        println!("dataforseo-proxy {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let (subcommand, rest): (&str, &[String]) = match args.split_first() {
         Some((first, rest))
             if first == "serve" || first == "check-config" || first == "restore" =>

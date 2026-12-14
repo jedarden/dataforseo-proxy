@@ -1,0 +1,159 @@
+# Example deployment for dataforseo-proxy (plan §13.1).
+#
+# This is the generic copy; the operator's real manifests live in the
+# private GitOps repository and are synced by ArgoCD — nobody applies
+# anything by hand, and there is no shell in production. Placeholders (each
+# one REPLACE_ME-…) are the values only the operator knows: the registry
+# mirror it pulls from, the storage class of the volume, and the config
+# source. The image tag is the VERSION file's contents; never a floating
+# tag.
+#
+# Shape, fixed by plan §13.1:
+# - one replica, Recreate strategy (one writer per database, plan §6.3);
+# - non-root uid 1000, read-only root filesystem;
+# - every write goes to the /data volume (database, WAL, lock file,
+#   pre-migration copies);
+# - the credential arrives as two files from a Secret the operator
+#   provisions out of band (plan §11: secrets are file references; the
+#   account's real values are never in this public repository);
+# - private-network ingress only — a plain ClusterIP Service, no ingress
+#   controller route, nothing public.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dataforseo-proxy
+  labels:
+    app.kubernetes.io/name: dataforseo-proxy
+    app.kubernetes.io/version: "0.1.0"
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dataforseo-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dataforseo-proxy
+    spec:
+      # Stop before anything starts as root or with a writable root
+      # filesystem: the image contract is uid 1000 plus a writable /data.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dataforseo-proxy
+          # REPLACE_ME-REGISTRY — the operator's registry path to the
+          # published image; the tag is the VERSION the binary reports.
+          image: REPLACE_ME-REGISTRY/ronaldraygun/dataforseo-proxy:0.1.0
+          imagePullPolicy: IfNotPresent
+          # Exec form, no shell (constraints.md: no shell in production).
+          # To run on a TOML file instead of the built-in defaults, mount a
+          # ConfigMap at /config and append:
+          #   - --config
+          #   - /config/config.toml
+          command:
+            - /dataforseo-proxy
+            - serve
+          env:
+            - name: DFS_DB_FILE
+              value: /data/dataforseo-proxy.db
+            # File names, never values (plan §11). The secret store syncs
+            # these files; the proxy re-reads them every 30 s, so rotation
+            # needs no restart (plan §8.1 EC-09). optional: true lets the
+            # first start happen before the credential exists — the service
+            # starts, serves stored answers, and refuses paid calls with
+            # 503 credential_invalid until the files appear.
+            - name: DFS_LOGIN_FILE
+              value: /credentials/api_login
+            - name: DFS_PASSWORD_FILE
+              value: /credentials/api_password
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: api-credentials
+              mountPath: /credentials
+              readOnly: true
+              optional: true
+            # REPLACE_ME-CONFIG — how the operator ships config.toml (a
+            # ConfigMap is typical); omit the mount to run on the defaults.
+            - name: config
+              mountPath: /config
+              readOnly: true
+              optional: true
+          resources:
+            # §12: 256 MiB memory budget, 0.5 CPU reference condition.
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          readinessProbe:
+            # /ready: the database is readable — stored answers can be
+            # served. It stays 200 without a credential (plan §8.1 EC-09).
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dataforseo-proxy-data
+        # REPLACE_ME-CREDENTIAL-SOURCE — the operator's secret store. The
+        # Secret must hold two keys, api_login and api_password; the
+        # operator's secret tooling provisions it, this manifest only
+        # mounts it. It is never committed with real values.
+        - name: api-credentials
+          secret:
+            secretName: REPLACE_ME-dataforseo-proxy-api-credentials
+            items:
+              - key: api_login
+                path: api_login
+              - key: api_password
+                path: api_password
+            optional: true
+        - name: config
+          configMap:
+            name: REPLACE_ME-dataforseo-proxy-config
+            optional: true
+---
+# Ten GiB on an explicitly named storage class (plan §13.1; the class is a
+# REPLACE_ME placeholder — the operator's cluster names its own). Responses
+# are kept indefinitely (plan §7.2): about 1.2 GB per 100,000 stored
+# answers (§6.4), plus the pre-migration copies (§8.4).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dataforseo-proxy-data
+  labels:
+    app.kubernetes.io/name: dataforseo-proxy
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: REPLACE_ME-STORAGE-CLASS
+  resources:
+    requests:
+      storage: 10Gi

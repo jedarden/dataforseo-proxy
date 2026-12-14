@@ -1,0 +1,19 @@
+# The build context stays small: the image builds from Cargo.toml,
+# Cargo.lock, rust-toolchain.toml, src/, migrations/ (include_str!-embedded
+# at compile time), benches/ (the manifest declares the hit benchmark
+# target) and VERSION — nothing else.
+.git
+.beads
+.github
+deploy
+docs
+scripts
+target
+tests
+*.db
+*.db.lock
+*.db-shm
+*.db-wal
+*.md
+.needle.yaml
+LICENSE

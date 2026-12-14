@@ -30,6 +30,23 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 
 Deployment comes with later phases (§9 of [the plan](docs/plan/plan.md)).
 
+### Container
+
+The image builds multi-stage from this repository (plan §13.1):
+
+```bash
+docker build --build-arg VERSION="$(cat VERSION)" \
+  -t ronaldraygun/dataforseo-proxy:"$(cat VERSION)" .
+```
+
+It runs non-root (uid 1000) on a read-only root filesystem with only
+`/data` writable, starts without a credential (`/ready` stays 200 and
+paid calls answer `503 credential_invalid` until the files appear), and
+reports its `VERSION` from `--version` and `/v1/status`. The generic
+deployment manifests are in [deploy/example/](deploy/example/); the build
+and the runtime contract are described in
+[docs/notes/container-image.md](docs/notes/container-image.md).
+
 ### Try it
 
 You need DataForSEO credentials in two files, named by `DFS_LOGIN_FILE` and `DFS_PASSWORD_FILE`. The sandbox is free, so trying it costs nothing:

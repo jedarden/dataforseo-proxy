@@ -133,6 +133,10 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // SQLite's temp files (sorter spills, materializations) default to a
+        // directory on the root filesystem; the container runs with a
+        // read-only root (plan §13.1), so temp space is memory.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         pre_migration_copy(&conn, path)?;
         migrate(&conn)?;
         Ok(Arc::new(Db {

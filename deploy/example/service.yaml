@@ -1,0 +1,20 @@
+# Example service for dataforseo-proxy (plan §13.1).
+#
+# A plain ClusterIP: the proxy fronts a paid account, so it is reachable
+# only from the private network and never exposed through an ingress or a
+# LoadBalancer. Callers reach http://dataforseo-proxy:8080 and send their
+# project name as the Basic username (plan §14.1).
+apiVersion: v1
+kind: Service
+metadata:
+  name: dataforseo-proxy
+  labels:
+    app.kubernetes.io/name: dataforseo-proxy
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dataforseo-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
