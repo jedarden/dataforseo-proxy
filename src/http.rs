@@ -46,6 +46,7 @@ use tokio::{
 };
 
 use crate::{
+    backup::BackupMetrics,
     config::EndpointRoute,
     ledger::{BudgetKind, Ledger, SettleOutcome, crash_point},
     money::MicroUsd,
@@ -141,12 +142,30 @@ pub struct AppState {
     pub endpoints: Arc<Vec<EndpointRoute>>,
     pub inflight: Arc<KeyLocks>,
     pub upstream_gate: UpstreamGate,
+    /// The backup metric the cycle worker stamps; `/metrics` exposes it
+    /// (plan §13.3: alert when no verified backup in 13 h). Shared even when
+    /// backup is unconfigured, so the gauge always exists (0 = never).
+    pub backup_metrics: Arc<BackupMetrics>,
+}
+
+/// `/metrics` (plan §13.3, §14.2). Prometheus text; the metrics the backup
+/// bead owns live here, later beads add theirs alongside.
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    format!(
+        "# HELP dfs_backup_verified_timestamp Unix time (seconds) of the last \
+         backup upload that passed download-and-open verification (plan §13.3); \
+         0 means never.\n\
+         # TYPE dfs_backup_verified_timestamp gauge\n\
+         dfs_backup_verified_timestamp {}\n",
+        state.backup_metrics.verified_timestamp()
+    )
 }
 
 pub fn router(state: AppState) -> Router {
     let mut app = Router::new()
         .route("/health", get(|| async { "ok\n" }))
-        .route("/ready", get(ready));
+        .route("/ready", get(ready))
+        .route("/metrics", get(metrics));
     for endpoint in state.endpoints.iter() {
         if endpoint.max_cost.is_paid() {
             // Paid: the sandbox route answers at no cost; the live route is

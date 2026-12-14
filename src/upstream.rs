@@ -26,8 +26,9 @@ impl Secret {
         Secret(value)
     }
 
-    /// Only `upstream` calls this, to build the Basic auth header.
-    fn expose(&self) -> &str {
+    /// Only credential consumers call this — to build the Basic auth header
+    /// (`upstream`) or an S3 request signature (`backup`).
+    pub(crate) fn expose(&self) -> &str {
         &self.0
     }
 }

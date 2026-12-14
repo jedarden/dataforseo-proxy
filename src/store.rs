@@ -132,6 +132,7 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        pre_migration_copy(&conn, path)?;
         migrate(&conn)?;
         Ok(Arc::new(Db {
             conn: Mutex::new(conn),
@@ -459,6 +460,52 @@ pub(crate) fn insert_on(
             } else {
                 Err(e)
             }
+        }
+    }
+}
+
+/// Rollback support (plan §8.4): before any migration runs, write
+/// `pre-migration-<version>.db` next to the database — a consistent copy of
+/// the database at the version it is migrating *from*, so the previous
+/// binary can still open it. Only the two newest copies are kept.
+fn pre_migration_copy(conn: &Connection, db_path: &Path) -> Result<(), StoreError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version as usize >= MIGRATIONS.len() {
+        return Ok(()); // nothing will migrate
+    }
+    let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let dest_path = dir.join(format!("pre-migration-{version}.db"));
+    let mut dest = Connection::open(&dest_path)?;
+    let backup = rusqlite::backup::Backup::new(conn, &mut dest)?;
+    backup.run_to_completion(64, Duration::from_millis(2), None)?;
+    drop(backup);
+    drop(dest);
+    keep_two_newest_pre_migration_copies(dir);
+    Ok(())
+}
+
+/// Best-effort housekeeping: keep the two newest `pre-migration-<n>.db`
+/// files (plan §8.4). A copy that cannot be removed is left in place.
+fn keep_two_newest_pre_migration_copies(dir: &Path) {
+    let mut copies: Vec<(i64, std::path::PathBuf)> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let version = name
+                    .strip_prefix("pre-migration-")?
+                    .strip_suffix(".db")?
+                    .parse::<i64>()
+                    .ok()?;
+                Some((version, entry.path()))
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in copies.into_iter().skip(2) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            eprintln!("warning: cannot remove old {}: {e}", path.display());
         }
     }
 }

@@ -71,6 +71,8 @@ pub struct Settings {
     pub reuse: ReuseSettings,
     #[serde(default = "default_upstream")]
     pub upstream: UpstreamSettings,
+    #[serde(default)]
+    pub backup: BackupSettings,
     #[serde(default = "default_endpoints")]
     pub endpoint: Vec<EndpointSettings>,
 }
@@ -186,6 +188,73 @@ fn default_upstream() -> UpstreamSettings {
     }
 }
 
+/// Snapshot storage (plan §13.3). Backup is **configured** when
+/// `endpoint_url` and `bucket` are both set; otherwise the service runs
+/// without backup (no startup restore, no upload cycle). The bucket signing
+/// values are never configuration values — they come from the files named by
+/// `DFS_S3_ACCESS_KEY_FILE` and `DFS_S3_SECRET_KEY_FILE`.
+///
+/// The plan names no configuration keys for the bucket, so these are the
+/// minimal set the S3 client needs; they are recorded as an open question in
+/// plan §16 (owner: operator, resolve by: first deployment).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSettings {
+    /// S3-compatible endpoint, `scheme://host[:port]`, path-style addressing.
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    /// The bucket the snapshots are written to.
+    #[serde(default)]
+    pub bucket: Option<String>,
+    /// Signature region (default `us-east-1`, what most S3-compatible
+    /// stores accept).
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Key prefix in front of every snapshot key (default
+    /// `dataforseo-proxy/`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+pub const DEFAULT_BACKUP_REGION: &str = "us-east-1";
+pub const DEFAULT_BACKUP_PREFIX: &str = "dataforseo-proxy/";
+
+/// A validated backup target: what [`crate::backup::S3ObjectStore`] needs.
+#[derive(Debug, Clone)]
+pub struct BackupTarget {
+    pub endpoint_url: String,
+    pub bucket: String,
+    pub region: String,
+    pub prefix: String,
+}
+
+impl BackupSettings {
+    /// Whether backup is configured (endpoint and bucket set together).
+    pub fn is_configured(&self) -> bool {
+        self.endpoint_url.is_some() && self.bucket.is_some()
+    }
+
+    /// The resolved target, with region and prefix defaults applied. Call
+    /// after [`Settings::validate`].
+    pub fn target(&self) -> Option<BackupTarget> {
+        if !self.is_configured() {
+            return None;
+        }
+        Some(BackupTarget {
+            endpoint_url: self.endpoint_url.clone().expect("checked above"),
+            bucket: self.bucket.clone().expect("checked above"),
+            region: self
+                .region
+                .clone()
+                .unwrap_or_else(|| DEFAULT_BACKUP_REGION.to_string()),
+            prefix: self
+                .prefix
+                .clone()
+                .unwrap_or_else(|| DEFAULT_BACKUP_PREFIX.to_string()),
+        })
+    }
+}
+
 /// One `[[endpoint]]` entry. `max_cost_usd` is a decimal string, validated
 /// into integer micro-dollars by [`EndpointSettings::max_cost`]; `"0"` marks
 /// a free endpoint, which is never a paid request (plan §4).
@@ -219,6 +288,7 @@ impl Default for Settings {
             budget: default_budget(),
             reuse: default_reuse(),
             upstream: default_upstream(),
+            backup: BackupSettings::default(),
             endpoint: default_endpoints(),
         }
     }
@@ -258,6 +328,16 @@ impl Settings {
                 ConfigError(format!("DFS_REUSE_DAYS={days:?} is not a whole number"))
             })?;
         }
+        let backup_key = |key: &str, target: &mut Option<String>| -> Result<(), ConfigError> {
+            if let Some(value) = env.get(key) {
+                *target = Some(value);
+            }
+            Ok(())
+        };
+        backup_key("DFS_BACKUP_ENDPOINT_URL", &mut self.backup.endpoint_url)?;
+        backup_key("DFS_BACKUP_BUCKET", &mut self.backup.bucket)?;
+        backup_key("DFS_BACKUP_REGION", &mut self.backup.region)?;
+        backup_key("DFS_BACKUP_PREFIX", &mut self.backup.prefix)?;
         Ok(())
     }
 
@@ -272,6 +352,54 @@ impl Settings {
         ] {
             if !base.starts_with("https://") && !base.starts_with("http://") {
                 return Err(ConfigError(format!("{key} must be an http(s) URL")));
+            }
+        }
+        // Backup: endpoint and bucket are configured together; the rest has
+        // defaults. The signing files are named by DFS_S3_ACCESS_KEY_FILE and
+        // DFS_S3_SECRET_KEY_FILE (checked when the store is built).
+        match (&self.backup.endpoint_url, &self.backup.bucket) {
+            (Some(_), Some(_)) | (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ConfigError(
+                    "backup.endpoint_url and backup.bucket must be set together \
+                     (or neither, to run without backup)"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(url) = &self.backup.endpoint_url
+            && !url.starts_with("https://")
+            && !url.starts_with("http://")
+        {
+            return Err(ConfigError(
+                "backup.endpoint_url must be an http(s) URL".to_string(),
+            ));
+        }
+        if let Some(bucket) = &self.backup.bucket {
+            let well_formed = (3..=63).contains(&bucket.len())
+                && bucket
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.');
+            if !well_formed {
+                return Err(ConfigError(
+                    "backup.bucket must be 3-63 lowercase letters, digits, dots or dashes"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(prefix) = &self.backup.prefix {
+            if prefix.starts_with('/') || prefix.contains("..") || prefix.contains("//") {
+                return Err(ConfigError(
+                    "backup.prefix must be a relative path without '..' or '//'".to_string(),
+                ));
+            }
+            if !prefix
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'/' | b'_' | b'.' | b'-'))
+            {
+                return Err(ConfigError(
+                    "backup.prefix allows lowercase letters, digits and / _ . -".to_string(),
+                ));
             }
         }
         self.budget

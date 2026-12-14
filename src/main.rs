@@ -4,7 +4,7 @@
 //! stored responses, replay on a repeated request. Budgets, ledger,
 //! reconciliation, backup and deployment are later phases.
 
-use dataforseo_proxy::{config, http, ledger, reconcile, store, upstream};
+use dataforseo_proxy::{backup, config, http, ledger, reconcile, store, upstream};
 
 use std::{path::Path, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -16,8 +16,11 @@ dataforseo-proxy
 USAGE:
     dataforseo-proxy serve [--config FILE] [--db FILE] [--bind ADDR]
     dataforseo-proxy check-config [--config FILE]
+    dataforseo-proxy restore --to PATH [--config FILE]
 
-Credential files are named by DFS_LOGIN_FILE and DFS_PASSWORD_FILE (plan §11).
+Credential files are named by DFS_LOGIN_FILE and DFS_PASSWORD_FILE (plan §11);
+bucket signing files by DFS_S3_ACCESS_KEY_FILE and DFS_S3_SECRET_KEY_FILE
+(plan §13.3). Secrets travel by reference: file names, never values.
 ";
 
 /// Exit codes (plan §14.3): 0 success, 1 failure, 2 usage or configuration.
@@ -121,17 +124,24 @@ fn load_settings(flags: &Flags) -> Result<Settings, RunError> {
 
 fn run(args: &[String]) -> Result<(), RunError> {
     let (subcommand, rest): (&str, &[String]) = match args.split_first() {
-        Some((first, rest)) if first == "serve" || first == "check-config" => {
+        Some((first, rest))
+            if first == "serve" || first == "check-config" || first == "restore" =>
+        {
             (first.as_str(), rest)
         }
         Some((other, _)) if other.starts_with('-') => ("serve", args), // flags imply serve
         Some((other, _)) => {
             return Err(RunError::Usage(format!(
-                "unknown command {other}; expected serve or check-config"
+                "unknown command {other}; expected serve, check-config or restore"
             )));
         }
         None => ("serve", &[]),
     };
+
+    if subcommand == "restore" {
+        return restore_command(rest);
+    }
+
     let flags = parse_flags(rest, subcommand)?;
     let settings = load_settings(&flags)?;
 
@@ -174,6 +184,13 @@ fn run(args: &[String]) -> Result<(), RunError> {
             // The credential is only checked for readability, never printed.
             println!("DFS_LOGIN_FILE {}", env_file_state("DFS_LOGIN_FILE"));
             println!("DFS_PASSWORD_FILE {}", env_file_state("DFS_PASSWORD_FILE"));
+            match settings.backup.target() {
+                Some(target) => println!(
+                    "backup: configured (bucket {}, region {}, prefix {})",
+                    target.bucket, target.region, target.prefix
+                ),
+                None => println!("backup: not configured"),
+            }
             Ok(())
         }
         _ => serve(&flags, settings),
@@ -204,6 +221,10 @@ fn env_file_state(key: &str) -> &'static str {
 }
 
 fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
+    // The snapshot store is built before anything opens the database: the
+    // startup restore (EC-13) may need it. Signing values come only from the
+    // env-named files; an unreadable file is invalid configuration (§13.1).
+    let backup_store = build_backup_store(&settings)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -236,6 +257,21 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
         // One process is the only writer (plan §6.3): a second instance on
         // the same database refuses to start.
         let exclusive_lock = ledger::ExclusiveLock::acquire(&flags.db).map_err(RunError::Failed)?;
+        // EC-13 (plan §8.1, §8.2): with a missing or corrupt database,
+        // restore the newest snapshot before anything opens it. An empty
+        // bucket starts empty; an unreachable bucket is fatal (exit 1), the
+        // supervisor retries — starting empty would forget this month's
+        // spend. Without backup configured this only quick-checks the file.
+        match backup::ensure_database(&flags.db, backup_store.as_ref()).await {
+            Ok(backup::StartupOutcome::Restored(key)) => {
+                eprintln!("startup: database was missing; restored snapshot {key}");
+            }
+            Ok(backup::StartupOutcome::StartedEmpty) => {
+                eprintln!("startup: no database and no snapshot to restore; starting empty");
+            }
+            Ok(backup::StartupOutcome::Present) => {}
+            Err(e) => return Err(RunError::Failed(format!("startup: {e}"))),
+        }
         let store = store::Store::open(&flags.db, settings.reuse.default_days).map_err(|e| {
             RunError::Failed(format!("cannot open database {}: {e}", flags.db.display()))
         })?;
@@ -283,6 +319,19 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             reconcile::Schedule::default(),
         ));
 
+        // The backup cycle: 5 minutes after start, then every 6 hours
+        // (plan §13.3). Failures are logged and retried at the next slot.
+        let backup_metrics = Arc::new(backup::BackupMetrics::default());
+        if let Some(object_store) = backup_store {
+            let service = backup::BackupService::new(
+                store.db(),
+                object_store,
+                db_dir.clone(),
+                Arc::clone(&backup_metrics),
+            );
+            tokio::spawn(backup::run_forever(service));
+        }
+
         let state = http::AppState {
             store,
             ledger,
@@ -290,6 +339,7 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             endpoints: Arc::new(endpoint_routes),
             inflight: Arc::new(http::KeyLocks::default()),
             upstream_gate: http::UpstreamGate::default(),
+            backup_metrics,
         };
         let listener = tokio::net::TcpListener::bind(&settings.server.bind)
             .await
@@ -305,5 +355,114 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
         axum::serve(listener, http::router(state))
             .await
             .map_err(|e| RunError::Failed(format!("server stopped: {e}")))
+    })
+}
+
+/// The snapshot store when `[backup]` is configured, `None` otherwise
+/// (plan §13.3). The signing files are read here, once; their values stay in
+/// wiped memory inside [`backup::S3Credentials`].
+fn build_backup_store(
+    settings: &Settings,
+) -> Result<Option<Arc<dyn backup::ObjectStore>>, RunError> {
+    let Some(target) = settings.backup.target() else {
+        return Ok(None);
+    };
+    let signing = backup::S3Credentials::from_env_files().map_err(|e| {
+        RunError::Config(config::ConfigError(format!(
+            "backup: {e}; name the signing files with DFS_S3_ACCESS_KEY_FILE \
+             and DFS_S3_SECRET_KEY_FILE"
+        )))
+    })?;
+    let store = backup::S3ObjectStore::new(
+        &target.endpoint_url,
+        &target.bucket,
+        &target.region,
+        &target.prefix,
+        signing,
+    )
+    .map_err(|e| RunError::Config(config::ConfigError(format!("backup: {e}"))))?;
+    Ok(Some(Arc::new(store)))
+}
+
+/// `dataforseo-proxy restore --to PATH` (plan §13.3, §14.3): download the
+/// newest snapshot, verify it, and write it to PATH. Refuses to overwrite an
+/// existing file. Exit 0 restored; 1 failed; 2 usage or configuration.
+fn restore_command(args: &[String]) -> Result<(), RunError> {
+    let mut config: Option<PathBuf> = None;
+    let mut to: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                config = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    RunError::Usage("restore: --config needs a value".to_string())
+                })?));
+            }
+            "--to" => {
+                i += 1;
+                to = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    RunError::Usage("restore: --to needs a value".to_string())
+                })?));
+            }
+            other => {
+                return Err(RunError::Usage(format!("restore: unknown flag {other}")));
+            }
+        }
+        i += 1;
+    }
+    let Some(to) = to else {
+        return Err(RunError::Usage(
+            "restore: --to PATH is required".to_string(),
+        ));
+    };
+
+    let settings = match &config {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                RunError::Config(ConfigError(format!("cannot read {}: {e}", path.display())))
+            })?;
+            Settings::from_toml(&text).map_err(RunError::Config)?
+        }
+        None => Settings::default(),
+    };
+    let mut settings = settings;
+    settings
+        .apply_env_overrides(&config::RealEnv)
+        .map_err(RunError::Config)?;
+    settings.validate().map_err(RunError::Config)?;
+    let Some(target) = settings.backup.target() else {
+        return Err(RunError::Config(ConfigError(
+            "restore: no [backup] is configured; set backup.endpoint_url and \
+             backup.bucket"
+                .to_string(),
+        )));
+    };
+    let signing = backup::S3Credentials::from_env_files().map_err(|e| {
+        RunError::Config(config::ConfigError(format!(
+            "backup: {e}; name the signing files with DFS_S3_ACCESS_KEY_FILE \
+             and DFS_S3_SECRET_KEY_FILE"
+        )))
+    })?;
+    let store = backup::S3ObjectStore::new(
+        &target.endpoint_url,
+        &target.bucket,
+        &target.region,
+        &target.prefix,
+        signing,
+    )
+    .map_err(|e| RunError::Config(config::ConfigError(format!("backup: {e}"))))?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| RunError::Failed(format!("cannot start tokio runtime: {e}")))?;
+    runtime.block_on(async move {
+        let object_store: std::sync::Arc<dyn backup::ObjectStore> = std::sync::Arc::new(store);
+        let key = backup::restore_newest(&object_store, &to)
+            .await
+            .map_err(|e| RunError::Failed(format!("restore failed: {e}")))?;
+        println!("restored snapshot {key} to {}", to.display());
+        Ok(())
     })
 }

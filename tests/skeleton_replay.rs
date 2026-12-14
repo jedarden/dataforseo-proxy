@@ -167,6 +167,7 @@ async fn failed_upstream_task_is_stored_but_never_reused() {
         endpoints: common::endpoint_routes(&settings),
         inflight: std::sync::Arc::new(dataforseo_proxy::http::KeyLocks::default()),
         upstream_gate: dataforseo_proxy::http::UpstreamGate::default(),
+        backup_metrics: std::sync::Arc::new(dataforseo_proxy::backup::BackupMetrics::default()),
     };
     let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

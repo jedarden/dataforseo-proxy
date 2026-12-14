@@ -17,6 +17,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use dataforseo_proxy::{
+    backup::BackupMetrics,
     config::{Settings, UpstreamSettings},
     http::{AppState, router},
     store::Store,
@@ -194,6 +195,7 @@ pub async fn spawn_app_with(
         endpoints: endpoint_routes(settings),
         inflight: Arc::new(dataforseo_proxy::http::KeyLocks::default()),
         upstream_gate: gate,
+        backup_metrics: Arc::new(BackupMetrics::default()),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
