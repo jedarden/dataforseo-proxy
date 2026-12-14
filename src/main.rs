@@ -6,7 +6,7 @@
 
 use dataforseo_proxy::{config, http, ledger, store, upstream};
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{path::Path, path::PathBuf, process::ExitCode, sync::Arc};
 
 use config::{ConfigError, Settings};
 
@@ -271,12 +271,30 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
         }
         let endpoint_routes = settings.endpoint_routes().map_err(RunError::Config)?;
 
+        // EC-12: on a nearly full disk the 16 MiB probe write fails and the
+        // service starts in stored-answers-only mode — stored answers keep
+        // working, and paid calls are refused until a write succeeds.
+        let db_dir = flags
+            .db
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Err(e) = store::storage_writable(&db_dir, store::STORAGE_PROBE_BYTES) {
+            eprintln!(
+                "warning: storage probe write of {} bytes failed ({e}); \
+                 starting in stored-answers-only mode",
+                store::STORAGE_PROBE_BYTES
+            );
+            store.mark_storage_failed();
+        }
+
         let state = http::AppState {
             store,
             ledger,
             upstream,
             endpoints: Arc::new(endpoint_routes),
             inflight: Arc::new(http::KeyLocks::default()),
+            upstream_gate: http::UpstreamGate::default(),
         };
         let listener = tokio::net::TcpListener::bind(&settings.server.bind)
             .await

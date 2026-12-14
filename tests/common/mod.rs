@@ -116,6 +116,9 @@ pub async fn fake_upstream() -> FakeUpstream {
 pub struct TestApp {
     pub addr: SocketAddr,
     pub store_dir: tempfile::TempDir,
+    /// A handle to the running server's store: the same `Db`, so test fault
+    /// injection and health checks act on the server, not a copy.
+    pub store: Store,
 }
 
 /// Settings pointed at `fake` for both upstream hosts.
@@ -147,6 +150,34 @@ pub async fn spawn_app(fake: &FakeUpstream) -> TestApp {
 /// control budgets, the endpoint list and which upstream the hosts point at
 /// (plan §5 Scenario 2). The settings' upstream bases are used as given.
 pub async fn spawn_app_with_settings(settings: &Settings) -> TestApp {
+    spawn_app_with(
+        settings,
+        default_upstream(settings),
+        dataforseo_proxy::http::UpstreamGate::default(),
+    )
+    .await
+}
+
+/// The default upstream client for the settings' bases, with the plan §8.2
+/// 120 s timeout — the same one production builds.
+pub fn default_upstream(settings: &Settings) -> Upstream {
+    Upstream::new(
+        settings.upstream.sandbox_base.clone(),
+        settings.upstream.live_base.clone(),
+        Some(credential()),
+    )
+    .expect("build upstream")
+}
+
+/// Spawn the application server with explicit components, for tests that
+/// need a slow or fast upstream client (Scenario 5's timeout) or a small
+/// admission gate (§12's queue). The settings still provide the endpoint
+/// list and budgets.
+pub async fn spawn_app_with(
+    settings: &Settings,
+    upstream: Upstream,
+    gate: dataforseo_proxy::http::UpstreamGate,
+) -> TestApp {
     let store_dir = tempfile::tempdir().expect("temp dir for store");
     let store = Store::open(
         &store_dir.path().join("test.db"),
@@ -157,16 +188,12 @@ pub async fn spawn_app_with_settings(settings: &Settings) -> TestApp {
         dataforseo_proxy::ledger::Budgets::from_settings(&settings.budget).expect("budgets");
     let ledger = dataforseo_proxy::ledger::Ledger::new(store.db(), budgets);
     let state = AppState {
-        store,
+        store: store.clone(),
         ledger,
-        upstream: Upstream::new(
-            settings.upstream.sandbox_base.clone(),
-            settings.upstream.live_base.clone(),
-            Some(credential()),
-        )
-        .expect("build upstream"),
+        upstream,
         endpoints: endpoint_routes(settings),
         inflight: Arc::new(dataforseo_proxy::http::KeyLocks::default()),
+        upstream_gate: gate,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -177,7 +204,11 @@ pub async fn spawn_app_with_settings(settings: &Settings) -> TestApp {
             .await
             .expect("app server");
     });
-    TestApp { addr, store_dir }
+    TestApp {
+        addr,
+        store_dir,
+        store,
+    }
 }
 
 /// Credential files with obvious fake values; nothing here is real.

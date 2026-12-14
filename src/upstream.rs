@@ -117,16 +117,34 @@ pub struct UpstreamReply {
 
 impl Upstream {
     /// The two upstream bases are configuration so tests can point at local
-    /// fakes; production keeps the fixed hosts (plan §11).
+    /// fakes; production keeps the fixed hosts (plan §11). The request
+    /// timeout is the plan §8.2 budget of 120 s.
     pub fn new(
         sandbox_base: String,
         live_base: String,
         credential: Option<Credential>,
     ) -> reqwest::Result<Self> {
+        Self::with_request_timeout(
+            sandbox_base,
+            live_base,
+            credential,
+            Duration::from_secs(120),
+        )
+    }
+
+    /// The same client with an explicit request timeout. Production uses
+    /// [`Upstream::new`]; Scenario 5's 504 test needs a short one so a
+    /// fake upstream can outlast it.
+    pub fn with_request_timeout(
+        sandbox_base: String,
+        live_base: String,
+        credential: Option<Credential>,
+        request_timeout: Duration,
+    ) -> reqwest::Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120)) // plan §8.2
+            .timeout(request_timeout)
             .build()?;
         Ok(Upstream {
             inner: Arc::new(Inner {

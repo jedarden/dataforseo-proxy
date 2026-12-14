@@ -44,8 +44,8 @@ Two deliberate refusals, not omissions:
 
 ## Error bodies
 
-Every 4xx this layer produces — `one_task_required`, `callback_not_allowed`, `invalid_body`, `invalid_project`, `project_required`, `endpoint_not_allowed`, `body_too_large` — carries the §14.4 body (`error.code`, `error.message`, `retryable: false`) and the `X-DFS-Proxy-Error` header with the code, asserted per code by `tests/request_checks.rs::every_4xx_error_has_the_proxy_shape`. The remaining §14.4 codes belong to later beads: `invalid_max_age` to the reuse bead, `budget_exceeded` to the ledger bead, `not_found` to the routes bead.
+Every 4xx this layer produces — `one_task_required`, `callback_not_allowed`, `invalid_body`, `invalid_project`, `project_required`, `endpoint_not_allowed`, `body_too_large` — carries the §14.4 body (`error.code`, `error.message`, `retryable: false`) and the `X-DFS-Proxy-Error` header with the code, asserted per code by `tests/request_checks.rs::every_4xx_error_has_the_proxy_shape`. Of the remaining §14.4 codes, `invalid_max_age` arrived with the reuse bead (`tests/max_age.rs`) and `budget_exceeded` with the ledger bead; `not_found` is still owed to the routes bead.
 
 ## What still isn't here
 
-Budget enforcement, reservations, the ledger, `X-DFS-Max-Age`, concurrency limits, `X-DFS-Budget-Remaining-USD` — all ledger and reuse bead work. `check-config` prints the budget section and endpoint list so operators can confirm a file before deploying it; the per-call budget check arrives with the ledger.
+Budget enforcement, reservations, the ledger, `X-DFS-Max-Age`, concurrency limits, `X-DFS-Budget-Remaining-USD` — delivered by the ledger and reuse beads (see [ledger-and-budgets.md](ledger-and-budgets.md) and [reuse-and-storage.md](reuse-and-storage.md)). `check-config` prints the budget section and endpoint list so operators can confirm a file before deploying it; the per-call budget check arrives with the ledger.

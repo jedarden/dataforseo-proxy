@@ -316,6 +316,24 @@ impl Ledger {
         response: &NewResponse<'_>,
         cost: Option<MicroUsd>,
     ) -> Result<SettleOutcome, LedgerError> {
+        // Every error path — including an early one — marks storage health:
+        // a committed response row is the proof that clears the Scenario 5
+        // refusal, and a failed write sets it.
+        let outcome = self.settle_with_response_inner(reservation, response, cost);
+        match &outcome {
+            Ok(_) => self.db.health.mark_ok(),
+            Err(_) => self.db.health.mark_failed(),
+        }
+        outcome
+    }
+
+    fn settle_with_response_inner(
+        &self,
+        reservation: &Reservation,
+        response: &NewResponse<'_>,
+        cost: Option<MicroUsd>,
+    ) -> Result<SettleOutcome, LedgerError> {
+        self.db.check_write_fault().map_err(LedgerError::from)?;
         let (body_gz, body_sha256) = prepare_body(response.body).map_err(|e| {
             LedgerError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
         })?;

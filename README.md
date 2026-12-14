@@ -11,10 +11,13 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 
 ## Status
 
-**The walking skeleton plus configuration, request validation and the ledger are in.**
+**The walking skeleton plus configuration, request validation, the ledger, and reuse are in.**
 
 - The configured endpoint list (§13.1 of [the plan](docs/plan/plan.md)) is registered as exact-match routes: `POST /sandbox/v3/<endpoint>` forwards to the sandbox at no cost, stores the exact response body in SQLite, and replays it when the same request comes again (`X-DFS-Cache: miss` then `hit`). `GET /v3/appendix/user_data` (and its `/sandbox` twin) is forwarded with `login` removed and never stored.
 - Live paid routes (`POST /v3/<endpoint>`) are served through the ledger, and only through it: the proxy looks for a reusable stored answer first, then reserves against the account and project budgets in one `BEGIN IMMEDIATE` transaction, replaces the caller's task `tag` with `dfs-proxy:<project>:<call_id>`, calls upstream, and stores the response and settles the reservation in one transaction. A call that would pass either budget is refused with 402 `budget_exceeded` and never reaches upstream. An identical request arriving together shares the first caller's paid call (per-key single-flight).
+- Every answer carries the §14.1 headers: `X-DFS-Cache` (`hit`, `miss` or `bypass`), `X-DFS-Called-At`, `X-DFS-Charge-USD`, `X-DFS-Budget-Remaining-USD` and `X-DFS-Stored`. `X-DFS-Max-Age: <seconds>` narrows or widens the reuse window for one call; `0` forces a fresh call (stored beside the old answer).
+- An upstream call runs detached from the caller's connection: a caller that disconnects does not stop the proxy from finishing the call, storing the answer and settling (EC-08). At most 10 upstream calls run at once; more queue for up to 60 s and then get 503 `busy` (§12).
+- When storage fails after a paid response, the caller still gets the body with `X-DFS-Stored: false`; further paid calls are refused with 503 `storage_unavailable` until a write succeeds again, and stored answers keep working throughout. A failed 16 MiB probe at startup starts the same refusal (EC-12).
 - A kill between reserve and settle loses nothing: leftover reservations become `unknown` at startup and count in full until reconciliation corrects them; a second process on the same database refuses to start (exclusive lock). `tests/crash.rs` proves both.
 - Configuration is TOML (`deploy/example/config.toml`) with `DFS_*` overrides; unknown keys and invalid values stop startup with the key name. `check-config` prints the effective configuration.
 - Money is integer micro-dollars parsed from the JSON number's text and rounded up (plan §6.4).

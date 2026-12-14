@@ -1,4 +1,4 @@
-//! Routes, headers and error bodies (plan §6.1, §14.1, §14.4).
+//! Routes, headers and error bodies (plan §6.1, §12, §14.1, §14.4).
 //!
 //! Every configured endpoint is registered as an **exact-match** route for
 //! both host kinds: `/v3/…` (live) and `/sandbox/v3/…`. There is no prefix
@@ -8,19 +8,26 @@
 //!
 //! Sandbox paid routes store and replay answers at no cost (EC-14). Live
 //! **paid** routes are the only path to the live upstream, and every one of
-//! them goes through the ledger (plan §3): look for a reusable answer, then
-//! reserve in one transaction that checks both budgets, set the task `tag`
-//! to `dfs-proxy:<project>:<call_id>`, call upstream, and store the response
-//! and settle the reservation in one transaction. Identical concurrent
-//! requests single-flight on a per-key lock, so callers that arrive together
-//! share one paid call. Live **free** endpoints (`max_cost_usd = "0"`, here
-//! `appendix/user_data`) are forwarded without storing, and `login` is
-//! removed from the response (plan §13.1). Request bodies above 1 MiB are
-//! refused; response bodies are returned exactly as DataForSEO sent them.
+//! them goes through the ledger (plan §3). The flow runs in a detached task
+//! that holds the per-key lock (§6.3), so a disconnected caller does not
+//! stop the call (EC-08) and identical arrivals share one paid call
+//! (Scenario 3): look for a reusable answer — the window is the configured
+//! one, or the caller's `X-DFS-Max-Age` (§14.1, EC-11; `0` bypasses the
+//! lookup) — then refuse while storage is down and unprobed (Scenario 5),
+//! wait for an upstream slot (§12: 10 at once, 60 s queue, then 503
+//! `busy`), reserve in one transaction that checks both budgets, set the
+//! task `tag` to `dfs-proxy:<project>:<call_id>`, call upstream, and store
+//! the response and settle the reservation in one transaction. Live **free**
+//! endpoints (`max_cost_usd = "0"`, here `appendix/user_data`) are
+//! forwarded without storing, and `login` is removed from the response
+//! (plan §13.1). Request bodies above 1 MiB are refused; response bodies
+//! are returned exactly as DataForSEO sent them, with the §14.1 `X-DFS-*`
+//! headers on every paid and sandbox answer.
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
@@ -33,7 +40,10 @@ use axum::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot},
+    time,
+};
 
 use crate::{
     config::EndpointRoute,
@@ -82,6 +92,47 @@ impl KeyLocks {
     }
 }
 
+/// The upstream-call admission gate (plan §12): at most 10 upstream calls
+/// run at once; further calls queue for up to 60 s and then get 503 `busy`.
+/// The numbers are the plan's budget; tests build a smaller gate to
+/// exercise the queue without the wait.
+#[derive(Clone)]
+pub struct UpstreamGate {
+    semaphore: Arc<Semaphore>,
+    queue_timeout: Duration,
+}
+
+/// The queued wait outlived the budget (§12: then 503 busy).
+#[derive(Debug)]
+pub struct QueueTimeout;
+
+impl UpstreamGate {
+    pub fn new(max_concurrent: usize, queue_timeout: Duration) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            queue_timeout,
+        }
+    }
+
+    /// Wait for an upstream-call slot within the queue budget. The permit
+    /// is held across the whole upstream call, so more than
+    /// `max_concurrent` calls are never in flight.
+    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit, QueueTimeout> {
+        let acquire = self.semaphore.clone().acquire_owned();
+        match time::timeout(self.queue_timeout, acquire).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(QueueTimeout),
+        }
+    }
+}
+
+impl Default for UpstreamGate {
+    /// The plan §12 budget: 10 concurrent upstream calls, 60 s queue.
+    fn default() -> Self {
+        Self::new(10, Duration::from_secs(60))
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -89,6 +140,7 @@ pub struct AppState {
     pub upstream: Upstream,
     pub endpoints: Arc<Vec<EndpointRoute>>,
     pub inflight: Arc<KeyLocks>,
+    pub upstream_gate: UpstreamGate,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -134,10 +186,12 @@ async fn not_allowed(uri: axum::http::Uri) -> Response {
     )
 }
 
-/// A live paid call (plan §6.2 data flow). Every step after the per-key
-/// lock is ordered so that no paid request can exist without an earlier
-/// committed ledger row (§8.3 invariant 1), and the response is stored and
-/// the reservation settled in one transaction (§6.4).
+/// A live paid call (plan §6.2 data flow). Everything after parsing runs in
+/// a detached task (EC-08: the caller may disconnect, but the upstream call
+/// finishes and its response is stored and settled). Every step is ordered
+/// so that no paid request can exist without an earlier committed ledger
+/// row (§8.3 invariant 1), and the response is stored and the reservation
+/// settled in one transaction (§6.4).
 async fn live_paid_call(
     State(state): State<AppState>,
     matched: MatchedPath,
@@ -164,6 +218,10 @@ async fn live_paid_call(
     if let Err(message) = request::validate_project(&project) {
         return proxy_error(StatusCode::BAD_REQUEST, "invalid_project", &message);
     }
+    let max_age = match parse_max_age(&headers) {
+        Ok(max_age) => max_age,
+        Err(()) => return invalid_max_age_response(),
+    };
     let task = match request::extract_single_task(&body) {
         Ok(task) => task,
         Err(err) => return body_error_response(&err),
@@ -180,16 +238,75 @@ async fn live_paid_call(
         }
     };
 
-    // Single-flight per key (§6.3): identical requests arrive together, the
-    // first reserves and pays, the rest then find its stored answer. The
-    // lock (and its map entry) is released before this function returns.
-    let response = {
-        let key_lock = state.inflight.lock_for(&key);
-        let _guard = key_lock.lock().await;
-        paid_request_locked(&state, path, &project, &task, &key, max_cost).await
+    // Single-flight per key (§6.3) and EC-08 together: the detached task
+    // holds the per-key lock for the whole reserve-call-store flow, so
+    // identical requests queue behind it and share its paid call — and when
+    // this handler is dropped by a disconnected caller, the task (and its
+    // lock) lives on and still stores the answer.
+    let key_lock = state.inflight.lock_for(&key);
+    let (send, receive) = oneshot::channel();
+    let flow = PaidFlow {
+        state,
+        path: path.to_string(),
+        project,
+        task,
+        key: key.clone(),
+        max_cost,
+        max_age,
+        key_lock,
     };
-    state.inflight.release(&key);
-    response
+    tokio::spawn(async move {
+        let response = flow.run().await;
+        // The receiver is gone only when the caller disconnected: the
+        // response was already stored and settled inside `run`.
+        let _ = send.send(response);
+    });
+    receive.await.unwrap_or_else(|_| {
+        proxy_error(
+            StatusCode::BAD_GATEWAY,
+            "upstream_unreachable",
+            "the paid call task did not complete",
+        )
+    })
+}
+
+/// The paid flow the detached task runs: reuse → storage gate → admission
+/// gate → reserve → call → store+settle, all under the per-key lock.
+struct PaidFlow {
+    state: AppState,
+    path: String,
+    project: String,
+    task: Value,
+    key: String,
+    max_cost: MicroUsd,
+    max_age: Option<Duration>,
+    key_lock: Arc<AsyncMutex<()>>,
+}
+
+impl PaidFlow {
+    async fn run(self) -> Response {
+        // Wait behind any identical in-flight request; when it finishes, its
+        // stored answer is found below. Holding the lock to the end of the
+        // flow is what makes 20 identical arrivals one paid call (§5
+        // Scenario 3).
+        let guard = self.key_lock.lock().await;
+        let response = paid_request_locked(
+            &self.state,
+            &self.path,
+            &self.project,
+            &self.task,
+            &self.key,
+            self.max_cost,
+            self.max_age,
+        )
+        .await;
+        drop(guard);
+        // Drop the task's own Arc first so `release` can see the map is the
+        // only holder left, then remove the (now unreferenced) entry.
+        drop(self.key_lock);
+        self.state.inflight.release(&self.key);
+        response
+    }
 }
 
 /// The flow under the per-key lock: reuse → reserve → call → store+settle.
@@ -200,11 +317,44 @@ async fn paid_request_locked(
     task: &Value,
     key: &str,
     max_cost: MicroUsd,
+    max_age: Option<Duration>,
 ) -> Response {
     // A stored answer inside the reuse window costs nothing (§5 Scenario 1).
-    if let Some(hit) = state.store.find_reusable(key) {
-        return hit_response(&state.ledger, project, hit);
+    // `X-DFS-Max-Age: 0` skips the lookup entirely (EC-11); any other value
+    // narrows or widens the window for this one call (§14.1).
+    let bypass = max_age == Some(Duration::ZERO);
+    if !bypass {
+        let window = max_age.unwrap_or_else(|| state.store.default_reuse_window());
+        if let Some(hit) = state.store.find_reusable_in_window(key, window) {
+            return hit_response(&state.ledger, project, hit);
+        }
     }
+
+    // Storage refused after a failed write (Scenario 5, EC-12): stored
+    // answers are served above, but nothing new is paid for until a write
+    // succeeds — the proxy proves that itself, there is no shell (§14.1 of
+    // constraints).
+    if state.store.storage_failed() && state.store.db().probe_write().is_err() {
+        return proxy_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "storage is unavailable; stored answers are still served",
+        );
+    }
+
+    // Admission gate (§12): 10 upstream calls at once, then a 60 s queue,
+    // then 503 busy. Waiting happens before the reservation, so a timed-out
+    // queue never leaves a reserved row behind.
+    let _permit = match state.upstream_gate.acquire().await {
+        Ok(permit) => permit,
+        Err(QueueTimeout) => {
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "the upstream call queue waited past 60 s; try again shortly",
+            );
+        }
+    };
 
     let reservation = match state
         .ledger
@@ -236,6 +386,8 @@ async fn paid_request_locked(
         Ok(reply) => reply,
         Err(e) => {
             // Connect refused before sending: nothing was bought (§8.2).
+            // Everything else (timeout, dropped connection) counts the
+            // reservation in full until reconciliation (§8.2, R2).
             let refund = matches!(e, UpstreamError::Connect(_));
             let reason = if refund {
                 "upstream connection refused before sending"
@@ -250,7 +402,21 @@ async fn paid_request_locked(
             if let Err(le) = outcome {
                 eprintln!("warning: could not update ledger after upstream error: {le}");
             }
-            return upstream_error_response(&e);
+            let charge = if refund {
+                MicroUsd::ZERO
+            } else {
+                max_cost // an unknown counts the reservation until reconciled
+            };
+            let remaining = state
+                .ledger
+                .budget_remaining(project)
+                .unwrap_or(MicroUsd::ZERO);
+            return paid_upstream_error_response(
+                &e,
+                charge.to_usd_string(),
+                remaining.to_usd_string(),
+                &now_rfc3339(),
+            );
         }
     };
 
@@ -301,17 +467,37 @@ async fn paid_request_locked(
         .ledger
         .budget_remaining(project)
         .unwrap_or(MicroUsd::ZERO);
+    let cache = if bypass { "bypass" } else { "miss" };
     json_body(
         StatusCode::from_u16(reply.http_status).unwrap_or(StatusCode::BAD_GATEWAY),
         reply.body,
         [
-            ("X-DFS-Cache", "miss".to_string()),
+            ("X-DFS-Cache", cache.to_string()),
             ("X-DFS-Called-At", called_at),
             ("X-DFS-Charge-USD", charge.to_usd_string()),
             ("X-DFS-Budget-Remaining-USD", remaining.to_usd_string()),
             ("X-DFS-Stored", stored_header),
         ]
         .into(),
+    )
+}
+
+/// `X-DFS-Max-Age: <seconds>` (§14.1, EC-11): `None` when the header is
+/// absent; `Some(0)` forces a fresh call. Anything unparsable is a 400.
+fn parse_max_age(headers: &HeaderMap) -> Result<Option<Duration>, ()> {
+    let Some(value) = headers.get("x-dfs-max-age") else {
+        return Ok(None);
+    };
+    let text = value.to_str().map_err(|_| ())?;
+    let seconds: u64 = text.trim().parse().map_err(|_| ())?;
+    Ok(Some(Duration::from_secs(seconds)))
+}
+
+fn invalid_max_age_response() -> Response {
+    proxy_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_max_age",
+        "X-DFS-Max-Age must be a whole number of seconds, 0 or more",
     )
 }
 
@@ -427,6 +613,18 @@ async fn free_call(
         return proxy_error(StatusCode::BAD_REQUEST, "invalid_project", &message);
     }
 
+    // Admission gate (§12): a free call is an upstream call too.
+    let _permit = match state.upstream_gate.acquire().await {
+        Ok(permit) => permit,
+        Err(QueueTimeout) => {
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "the upstream call queue waited past 60 s; try again shortly",
+            );
+        }
+    };
+
     match state.upstream.call_free(kind, &upstream_path).await {
         Ok(reply) => {
             let body = remove_login_field(&reply.body);
@@ -485,24 +683,52 @@ async fn sandbox_call(
         );
     }
 
+    let max_age = match parse_max_age(&headers) {
+        Ok(max_age) => max_age,
+        Err(()) => return invalid_max_age_response(),
+    };
     let task = match request::extract_single_task(&body) {
         Ok(task) => task,
         Err(err) => return body_error_response(&err),
     };
     let key = request::request_key(HostKind::Sandbox, upstream_path, &task);
 
-    // A stored answer inside the reuse window costs nothing (EC-14).
-    if let Some(hit) = state.store.find_reusable(&key) {
-        return json_body(
-            StatusCode::OK,
-            hit.body.into(),
-            vec![
-                ("X-DFS-Cache", "hit".to_string()),
-                ("X-DFS-Called-At", hit.called_at),
-                ("X-DFS-Stored", "true".to_string()),
-            ],
-        );
+    // A stored answer inside the reuse window costs nothing (EC-14); the
+    // reuse window is per-call overridable exactly as on the live route.
+    let bypass = max_age == Some(Duration::ZERO);
+    if !bypass {
+        let window = max_age.unwrap_or_else(|| state.store.default_reuse_window());
+        if let Some(hit) = state.store.find_reusable_in_window(&key, window) {
+            let remaining = state
+                .ledger
+                .budget_remaining(&project)
+                .unwrap_or(MicroUsd::ZERO);
+            return json_body(
+                StatusCode::OK,
+                hit.body.into(),
+                [
+                    ("X-DFS-Cache", "hit".to_string()),
+                    ("X-DFS-Called-At", hit.called_at),
+                    ("X-DFS-Charge-USD", "0.000000".to_string()),
+                    ("X-DFS-Budget-Remaining-USD", remaining.to_usd_string()),
+                    ("X-DFS-Stored", "true".to_string()),
+                ]
+                .into(),
+            );
+        }
     }
+
+    // Admission gate (§12): sandbox calls are upstream calls too.
+    let _permit = match state.upstream_gate.acquire().await {
+        Ok(permit) => permit,
+        Err(QueueTimeout) => {
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "the upstream call queue waited past 60 s; try again shortly",
+            );
+        }
+    };
 
     // Miss: call the sandbox, store the exact body, replay it later.
     let sent_body = body.clone();
@@ -529,12 +755,19 @@ async fn sandbox_call(
                 eprintln!("warning: could not store response: {e}");
                 stored_header = "false".to_string();
             }
+            let remaining = state
+                .ledger
+                .budget_remaining(&project)
+                .unwrap_or(MicroUsd::ZERO);
+            let cache = if bypass { "bypass" } else { "miss" };
             json_body(
                 StatusCode::from_u16(reply.http_status).unwrap_or(StatusCode::BAD_GATEWAY),
                 reply.body,
                 [
-                    ("X-DFS-Cache", "miss".to_string()),
+                    ("X-DFS-Cache", cache.to_string()),
                     ("X-DFS-Called-At", called_at),
+                    ("X-DFS-Charge-USD", "0.000000".to_string()),
+                    ("X-DFS-Budget-Remaining-USD", remaining.to_usd_string()),
                     ("X-DFS-Stored", stored_header),
                 ]
                 .into(),
@@ -612,24 +845,63 @@ fn body_error_response(err: &BodyError) -> Response {
     proxy_error(status, err.code, &err.message)
 }
 
+/// A free or sandbox upstream error: the §14.4 shape with
+/// `X-DFS-Proxy-Error`. No charge headers — nothing was bought.
 fn upstream_error_response(err: &UpstreamError) -> Response {
+    let (status, code, message) = classify_upstream_error(err);
+    proxy_error(status, code, message)
+}
+
+/// A paid upstream error: the §14.4 shape with `X-DFS-Proxy-Error`, plus
+/// the §14.1 charge headers — the ledger effect of the call is already
+/// decided (refunded at 0, or `unknown` counting the reservation).
+fn paid_upstream_error_response(
+    err: &UpstreamError,
+    charge: String,
+    remaining: String,
+    called_at: &str,
+) -> Response {
+    let (status, code, message) = classify_upstream_error(err);
+    let body = json!({"error": {"code": code, "message": message, "retryable": false}});
+    let mut response = (status, axum::Json(body)).into_response();
+    if let Ok(value) = header::HeaderValue::from_str(code) {
+        response.headers_mut().insert("X-DFS-Proxy-Error", value);
+    }
+    for (name, value) in [
+        ("X-DFS-Cache", "miss".to_string()),
+        ("X-DFS-Called-At", called_at.to_string()),
+        ("X-DFS-Charge-USD", charge),
+        ("X-DFS-Budget-Remaining-USD", remaining),
+        ("X-DFS-Stored", "false".to_string()),
+    ] {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(&value),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response
+}
+
+fn classify_upstream_error(err: &UpstreamError) -> (StatusCode, &'static str, &'static str) {
     match err {
-        UpstreamError::CredentialMissing | UpstreamError::CredentialUnreadable(_) => proxy_error(
+        UpstreamError::CredentialMissing | UpstreamError::CredentialUnreadable(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "credential_invalid",
             "the API credential is missing or unreadable",
         ),
-        UpstreamError::Connect(_) => proxy_error(
+        UpstreamError::Connect(_) => (
             StatusCode::BAD_GATEWAY,
             "upstream_unreachable",
             "the upstream host could not be reached",
         ),
-        UpstreamError::Timeout(_) => proxy_error(
+        UpstreamError::Timeout(_) => (
             StatusCode::GATEWAY_TIMEOUT,
             "upstream_timeout",
             "the upstream host did not answer in time",
         ),
-        UpstreamError::Other(_) => proxy_error(
+        UpstreamError::Other(_) => (
             StatusCode::BAD_GATEWAY,
             "upstream_unreachable",
             "the upstream call failed",

@@ -15,7 +15,10 @@
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -59,11 +62,59 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// Whether storage is (believed to be) unusable (plan §5 Scenario 5, EC-12).
+///
+/// The flag is set when a response write fails and cleared when a response
+/// write or a probe write succeeds — *only* those: a tiny ledger-only update
+/// succeeding proves nothing about room for a response body, so while the
+/// flag is up the paid path refuses to buy answers it cannot store. Stored
+/// answers keep working either way (they are only read).
+#[derive(Default)]
+pub struct StorageHealth {
+    failed: AtomicBool,
+    /// Test fault injection (plan §10.1): while set, every storage write
+    /// fails as if the disk were full. Never set outside tests.
+    injected: AtomicBool,
+}
+
+impl std::fmt::Debug for StorageHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageHealth")
+            .field("failed", &self.failed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl StorageHealth {
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn mark_ok(&self) {
+        self.failed.store(false, Ordering::Relaxed);
+    }
+
+    /// Test fault injection: make every storage write fail as `SQLITE_FULL`
+    /// (a full disk) until switched off. Production never calls this.
+    pub fn inject_failure(&self, on: bool) {
+        self.injected.store(on, Ordering::Relaxed);
+    }
+
+    fn fault_injected(&self) -> bool {
+        self.injected.load(Ordering::Relaxed)
+    }
+}
+
 /// The SQLite database: one write connection behind a mutex (plan §6.3).
 /// Shared by [`Store`] and [`crate::ledger::Ledger`] so a response insert
 /// and its settlement share one transaction.
 pub struct Db {
     conn: Mutex<Connection>,
+    pub health: Arc<StorageHealth>,
 }
 
 impl std::fmt::Debug for Db {
@@ -84,6 +135,7 @@ impl Db {
         migrate(&conn)?;
         Ok(Arc::new(Db {
             conn: Mutex::new(conn),
+            health: Arc::new(StorageHealth::default()),
         }))
     }
 
@@ -92,6 +144,71 @@ impl Db {
     pub fn connection(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().expect("database mutex is never poisoned")
     }
+
+    /// The storage health this database's writers update.
+    pub fn health(&self) -> &StorageHealth {
+        &self.health
+    }
+
+    /// Guard for every response write: under test fault injection it fails
+    /// with `SQLITE_FULL` — exactly the disk-full error the fault models.
+    pub(crate) fn check_write_fault(&self) -> Result<(), rusqlite::Error> {
+        if self.health.fault_injected() {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("injected storage fault: disk full".to_string()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A small real write, as a probe (Scenario 5: paid calls are refused
+    /// "until a write succeeds"; there is no shell in production, so the
+    /// proxy must prove recovery itself). Writes the current `user_version`
+    /// back — a header page write through the same WAL a response body
+    /// would take, with no data residue. Marks storage health by outcome.
+    pub fn probe_write(&self) -> Result<(), StoreError> {
+        let result = (|| -> Result<(), StoreError> {
+            self.check_write_fault()?;
+            let conn = self.connection();
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            conn.pragma_update(None, "user_version", version)?;
+            Ok(())
+        })();
+        match &result {
+            Ok(()) => self.health.mark_ok(),
+            Err(_) => self.health.mark_failed(),
+        }
+        result
+    }
+}
+
+/// The EC-12 startup probe size: a response may be up to 32 MiB, and the
+/// measured SERP body is about 12 KiB compressed, so half the maximum is
+/// the heuristic for "a response would fit".
+pub const STORAGE_PROBE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Write `size_bytes` zeros to a temporary file in `dir` and delete it
+/// (EC-12: the startup check for "a response would fit on this volume").
+/// The file lands in the same directory (usually the same volume) as the
+/// database, so a nearly full disk fails it.
+pub fn storage_writable(dir: &Path, size_bytes: usize) -> Result<(), std::io::Error> {
+    let probe = dir.join(format!(".dfs-storage-probe-{}", std::process::id()));
+    let result = (|| -> Result<(), std::io::Error> {
+        use std::io::Write as _;
+        let zeros = vec![0u8; 64 * 1024];
+        let mut file = std::fs::File::create(&probe)?;
+        let mut left = size_bytes;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            file.write_all(&zeros[..n])?;
+            left -= n;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&probe);
+    result
 }
 
 #[derive(Clone)]
@@ -174,10 +291,23 @@ impl Store {
         Arc::clone(&self.db)
     }
 
-    /// Newest reusable response for the key, inside the reuse window (§8.3
-    /// invariant 3, EC-07). A future-dated or expired row is not reusable;
-    /// served bytes are verified against the stored hash.
+    /// The configured reuse window, when the call does not override it with
+    /// `X-DFS-Max-Age` (plan §14.1).
+    pub fn default_reuse_window(&self) -> Duration {
+        self.reuse_window
+    }
+
+    /// Newest reusable response for the key, inside the configured reuse
+    /// window (§8.3 invariant 3, EC-07).
     pub fn find_reusable(&self, key: &str) -> Option<StoredResponse> {
+        self.find_reusable_in_window(key, self.reuse_window)
+    }
+
+    /// Newest reusable response for the key, inside `window` — the per-call
+    /// window `X-DFS-Max-Age` narrows or widens (plan §14.1, EC-11). A
+    /// future-dated or expired row is not reusable (EC-07: reuse compares
+    /// stored UTC times); served bytes are verified against the stored hash.
+    pub fn find_reusable_in_window(&self, key: &str, window: Duration) -> Option<StoredResponse> {
         let conn = self.db.connection();
         let row = conn
             .query_row(
@@ -201,7 +331,7 @@ impl Store {
         if called > now {
             return None; // a response dated in the future is not reusable
         }
-        if now - called > self.reuse_window {
+        if now - called > window {
             return None;
         }
         let body = match gzip_decompress(&row.2) {
@@ -233,11 +363,42 @@ impl Store {
     /// paid responses are inserted by [`crate::ledger`] in the same
     /// transaction as their settlement. A duplicate provider id (impossible
     /// in normal flow, guarded anyway) is stored with a NULL id rather than
-    /// lost.
+    /// lost. Storage health follows the outcome: a success is the proof
+    /// that clears the Scenario 5 refusal.
     pub fn insert(&self, row: &NewResponse) -> Result<(), StoreError> {
-        let (body_gz, body_sha256) = prepare_body(row.body).map_err(StoreError::Io)?;
-        let conn = self.db.connection();
-        insert_on(&conn, row, &body_gz, &body_sha256).map_err(StoreError::Sqlite)
+        if let Err(e) = self.db.check_write_fault() {
+            self.db.health.mark_failed();
+            return Err(e.into());
+        }
+        let result = (|| -> Result<(), StoreError> {
+            let (body_gz, body_sha256) = prepare_body(row.body).map_err(StoreError::Io)?;
+            let conn = self.db.connection();
+            insert_on(&conn, row, &body_gz, &body_sha256).map_err(StoreError::Sqlite)
+        })();
+        match &result {
+            Ok(()) => self.db.health.mark_ok(),
+            Err(_) => self.db.health.mark_failed(),
+        }
+        result
+    }
+
+    /// Whether storage is currently believed unusable (Scenario 5, EC-12):
+    /// paid calls are refused until a write succeeds; stored answers are
+    /// read-only and keep working.
+    pub fn storage_failed(&self) -> bool {
+        self.db.health.is_failed()
+    }
+
+    /// Mark storage unusable at startup (EC-12: the 16 MiB probe write
+    /// failed) — the service starts in stored-answers-only mode.
+    pub fn mark_storage_failed(&self) {
+        self.db.health.mark_failed();
+    }
+
+    /// Test fault injection (plan §10.1): every storage write fails as a
+    /// full disk until switched off. Production never calls this.
+    pub fn inject_storage_fault(&self, on: bool) {
+        self.db.health.inject_failure(on);
     }
 
     /// `/ready` checks the database is readable (plan §13.3).
@@ -471,5 +632,86 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(&dir.path().join("w.db"), 5).expect("open");
         assert_eq!(store.reuse_window, Duration::from_secs(5 * 86_400));
+    }
+
+    #[test]
+    fn per_call_window_narrows_and_widens() {
+        let path = temp_db("window");
+        let store = Store::open(&path, 30).expect("open");
+        let body = br#"{"v":1}"#.to_vec();
+        store
+            .insert(&sample("key", "2026-11-20T00:00:00Z", &body))
+            .expect("insert");
+        // About 24 days old at the time of writing: inside 30 days, outside
+        // one day, inside 40. (The tests only ever compare UTC stored times,
+        // EC-07.)
+        let one_day = Duration::from_secs(86_400);
+        let forty_days = Duration::from_secs(40 * 86_400);
+        assert!(
+            store.find_reusable_in_window("key", one_day).is_none(),
+            "narrowed window misses an older row"
+        );
+        assert!(
+            store.find_reusable_in_window("key", forty_days).is_some(),
+            "widened window hits"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn injected_fault_fails_writes_and_marks_health() {
+        let path = temp_db("fault");
+        let store = Store::open(&path, 30).expect("open");
+        let body = br#"{"v":1}"#.to_vec();
+        store.inject_storage_fault(true);
+        let error = store
+            .insert(&sample("key", &now_rfc3339(), &body))
+            .expect_err("faulted write must fail");
+        let text = error.to_string();
+        assert!(text.contains("disk full"), "models a full disk: {text}");
+        assert!(store.storage_failed(), "health marked failed");
+
+        store.inject_storage_fault(false);
+        store
+            .insert(&sample("key", &now_rfc3339(), &body))
+            .expect("a successful write");
+        assert!(
+            !store.storage_failed(),
+            "a successful write clears the flag"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn probe_write_marks_health_by_outcome() {
+        let path = temp_db("probe");
+        let store = Store::open(&path, 30).expect("open");
+        store.mark_storage_failed();
+        store
+            .db
+            .probe_write()
+            .expect("a small write succeeds on a writable volume");
+        assert!(
+            !store.storage_failed(),
+            "a succeeded probe write clears the flag"
+        );
+        store.inject_storage_fault(true);
+        store
+            .db
+            .probe_write()
+            .expect_err("the probe fails under the fault too");
+        assert!(store.storage_failed());
+        store.inject_storage_fault(false);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn storage_probe_write_checks_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        storage_writable(dir.path(), 1024).expect("a writable directory accepts a small probe");
+        storage_writable(dir.path(), STORAGE_PROBE_BYTES)
+            .expect("a writable directory accepts the 16 MiB probe");
+        storage_writable(&dir.path().join("missing"), 1024)
+            .expect_err("a missing directory fails the probe");
     }
 }
