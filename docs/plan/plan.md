@@ -321,7 +321,7 @@ No earlier version exists. `scripts/import.sh URL DIR` posts saved `*.json.gz` f
 
 `/health`: process is up. `/ready`: database readable. `/metrics`: Prometheus. Alerts: credential rejected for 15 minutes; spend above 80% of the account budget; any `external` spend after cutover; no successful reconciliation in 13 h; no verified backup in 13 h; volume above 80%.
 
-**Backup:** every 6 h, SQLite online backup → integrity check → gzip → S3-compatible bucket. Keep 28 six-hourly and 12 monthly snapshots. After each upload the service downloads the newest snapshot, opens it, and compares its row counts; only then is `dfs_backup_verified_timestamp` set. Restore is automatic (EC-13); `dataforseo-proxy restore --to PATH` does it by hand and refuses to overwrite a file. Credentials for the bucket come from `DFS_S3_ACCESS_KEY_FILE` and `DFS_S3_SECRET_KEY_FILE`.
+**Backup:** 5 minutes after start and then every 6 h, SQLite online backup → integrity check → gzip → S3-compatible bucket. Keep 28 six-hourly and 12 monthly snapshots. After each upload the service downloads the newest snapshot, opens it, and compares its row counts; only then is `dfs_backup_verified_timestamp` set. Restore is automatic (EC-13); `dataforseo-proxy restore --to PATH` does it by hand and refuses to overwrite a file. Credentials for the bucket come from `DFS_S3_ACCESS_KEY_FILE` and `DFS_S3_SECRET_KEY_FILE`.
 
 ## 14. API / Interface Design
 
