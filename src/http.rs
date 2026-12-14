@@ -6,16 +6,22 @@
 //! relay (plan §3, §11). Everything else falls to the fallback and is
 //! refused with 403 `endpoint_not_allowed`.
 //!
-//! Sandbox paid routes store and replay answers (EC-14). Live **paid**
-//! routes are registered but refuse until the ledger turns them on —
-//! plan §3 requires a committed reservation before any paid request, so
-//! this build has no code path that sends one. Live **free** endpoints
-//! (`max_cost_usd = "0"`, here `appendix/user_data`) are forwarded without
-//! storing, and `login` is removed from the response (plan §13.1). Request
-//! bodies above 1 MiB are refused; response bodies are returned exactly as
-//! DataForSEO sent them.
+//! Sandbox paid routes store and replay answers at no cost (EC-14). Live
+//! **paid** routes are the only path to the live upstream, and every one of
+//! them goes through the ledger (plan §3): look for a reusable answer, then
+//! reserve in one transaction that checks both budgets, set the task `tag`
+//! to `dfs-proxy:<project>:<call_id>`, call upstream, and store the response
+//! and settle the reservation in one transaction. Identical concurrent
+//! requests single-flight on a per-key lock, so callers that arrive together
+//! share one paid call. Live **free** endpoints (`max_cost_usd = "0"`, here
+//! `appendix/user_data`) are forwarded without storing, and `login` is
+//! removed from the response (plan §13.1). Request bodies above 1 MiB are
+//! refused; response bodies are returned exactly as DataForSEO sent them.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     Router,
@@ -27,9 +33,12 @@ use axum::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     config::EndpointRoute,
+    ledger::{BudgetKind, Ledger, SettleOutcome, crash_point},
+    money::MicroUsd,
     request::{self, BodyError, HostKind},
     store::{NewResponse, Store, now_rfc3339},
     upstream::{Upstream, UpstreamError},
@@ -38,11 +47,48 @@ use crate::{
 /// Request bodies above 1 MiB are refused (plan §14.4).
 pub const BODY_LIMIT: usize = 1_048_576;
 
+/// The task `tag` the proxy owns (plan §6.2): provider history returns it,
+/// so reconciliation can match a call whose response never arrived.
+pub fn proxy_tag(project: &str, call_id: &str) -> String {
+    format!("dfs-proxy:{project}:{call_id}")
+}
+
+/// In-memory per-key locks (plan §6.3: sufficient with one process).
+/// Identical requests single-flight: the first reserves and pays, the rest
+/// then find its stored answer.
+#[derive(Default)]
+pub struct KeyLocks {
+    map: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl KeyLocks {
+    fn lock_for(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.map.lock().expect("key-locks mutex is never poisoned");
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Drop the entry once no request still holds it, so the map does not
+    /// grow with every distinct request ever seen.
+    fn release(&self, key: &str) {
+        let mut map = self.map.lock().expect("key-locks mutex is never poisoned");
+        if let Some(lock) = map.get(key)
+            && Arc::strong_count(lock) == 1
+        {
+            map.remove(key);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
+    pub ledger: Ledger,
     pub upstream: Upstream,
     pub endpoints: Arc<Vec<EndpointRoute>>,
+    pub inflight: Arc<KeyLocks>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -51,11 +97,11 @@ pub fn router(state: AppState) -> Router {
         .route("/ready", get(ready));
     for endpoint in state.endpoints.iter() {
         if endpoint.max_cost.is_paid() {
-            // Paid: the sandbox route works today; the live route refuses
-            // until the ledger owns reservations (plan §3, §9 Phase 1).
+            // Paid: the sandbox route answers at no cost; the live route is
+            // served only through the ledger's reserve-and-settle path.
             app = app
                 .route(&format!("/sandbox{}", endpoint.path), post(sandbox_call))
-                .route(&endpoint.path, post(live_paid_not_served));
+                .route(&endpoint.path, post(live_paid_call));
         } else {
             // Free: forwarded against both hosts, never stored (§13.1).
             app = app.route(&endpoint.path, get(free_call_live)).route(
@@ -88,21 +134,253 @@ async fn not_allowed(uri: axum::http::Uri) -> Response {
     )
 }
 
-/// Live paid routes exist so the endpoint list is exact on both host kinds,
-/// but they refuse until the ledger turns them on: plan §3 requires a
-/// committed ledger row before any paid request, and without the ledger
-/// there is no way to write one.
-async fn live_paid_not_served(matched: MatchedPath) -> Response {
-    proxy_error(
-        StatusCode::FORBIDDEN,
-        "endpoint_not_allowed",
-        &format!(
-            "endpoint {} is configured, but live paid calls are served only \
-             when the ledger is active; use /sandbox{} at no cost",
-            matched.as_str(),
-            matched.as_str()
-        ),
+/// A live paid call (plan §6.2 data flow). Every step after the per-key
+/// lock is ordered so that no paid request can exist without an earlier
+/// committed ledger row (§8.3 invariant 1), and the response is stored and
+/// the reservation settled in one transaction (§6.4).
+async fn live_paid_call(
+    State(state): State<AppState>,
+    matched: MatchedPath,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body: Bytes = match read_body_limited(body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    // The registered route is the configured upstream path itself.
+    let path = matched.as_str();
+
+    let project = match basic_username(&headers) {
+        Some(name) => name,
+        None => {
+            return proxy_error(
+                StatusCode::UNAUTHORIZED,
+                "project_required",
+                "send the project name as the Basic username",
+            );
+        }
+    };
+    if let Err(message) = request::validate_project(&project) {
+        return proxy_error(StatusCode::BAD_REQUEST, "invalid_project", &message);
+    }
+    let task = match request::extract_single_task(&body) {
+        Ok(task) => task,
+        Err(err) => return body_error_response(&err),
+    };
+    let key = request::request_key(HostKind::Live, path, &task);
+    let max_cost = match state.endpoints.iter().find(|e| e.path == path) {
+        Some(endpoint) => endpoint.max_cost,
+        None => {
+            return proxy_error(
+                StatusCode::FORBIDDEN,
+                "endpoint_not_allowed",
+                &format!("endpoint {path} is not in the configuration"),
+            );
+        }
+    };
+
+    // Single-flight per key (§6.3): identical requests arrive together, the
+    // first reserves and pays, the rest then find its stored answer. The
+    // lock (and its map entry) is released before this function returns.
+    let response = {
+        let key_lock = state.inflight.lock_for(&key);
+        let _guard = key_lock.lock().await;
+        paid_request_locked(&state, path, &project, &task, &key, max_cost).await
+    };
+    state.inflight.release(&key);
+    response
+}
+
+/// The flow under the per-key lock: reuse → reserve → call → store+settle.
+async fn paid_request_locked(
+    state: &AppState,
+    path: &str,
+    project: &str,
+    task: &Value,
+    key: &str,
+    max_cost: MicroUsd,
+) -> Response {
+    // A stored answer inside the reuse window costs nothing (§5 Scenario 1).
+    if let Some(hit) = state.store.find_reusable(key) {
+        return hit_response(&state.ledger, project, hit);
+    }
+
+    let reservation = match state
+        .ledger
+        .reserve(project, path, key, max_cost, &now_rfc3339())
+    {
+        Ok(reservation) => reservation,
+        Err(refusal) => return budget_refusal_response(&refusal),
+    };
+    // ---- crash point: reservation committed, request not yet sent ----
+    crash_point("after_reserve");
+
+    // The proxy owns the `tag` field (plan §6.2); the caller's is dropped.
+    let tagged_task = set_task_tag(task, &proxy_tag(project, &reservation.call_id));
+    let sent_json = match serde_json::to_string(&json!([tagged_task])) {
+        Ok(text) => text,
+        Err(e) => {
+            return proxy_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_body",
+                &format!("cannot serialize the upstream request: {e}"),
+            );
+        }
+    };
+    let reply = match state
+        .upstream
+        .call_live(path, Bytes::from(sent_json.clone().into_bytes()))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(e) => {
+            // Connect refused before sending: nothing was bought (§8.2).
+            let refund = matches!(e, UpstreamError::Connect(_));
+            let reason = if refund {
+                "upstream connection refused before sending"
+            } else {
+                "upstream did not answer (timeout or dropped connection)"
+            };
+            let outcome = if refund {
+                state.ledger.refund(&reservation, reason)
+            } else {
+                state.ledger.mark_unknown(&reservation, reason)
+            };
+            if let Err(le) = outcome {
+                eprintln!("warning: could not update ledger after upstream error: {le}");
+            }
+            return upstream_error_response(&e);
+        }
+    };
+
+    // ---- crash point: upstream answered, nothing stored or settled ----
+    crash_point("after_response");
+
+    let inspection = request::inspect_response(&reply.body);
+    let cost = top_level_cost(&reply.body);
+    let called_at = now_rfc3339();
+    let row = NewResponse {
+        ledger_id: Some(reservation.ledger_id),
+        provider_id: inspection.provider_id.as_deref(),
+        request_key: key,
+        endpoint: path,
+        project,
+        request_json: &sent_json,
+        called_at: &called_at,
+        http_status: reply.http_status,
+        reusable: inspection.reusable,
+        body: &reply.body,
+    };
+    let mut stored_header = "true".to_string();
+    let outcome = match state
+        .ledger
+        .record_response_and_settle(&reservation, &row, cost)
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // Storage failed after the response arrived: the caller still
+            // gets the body with X-DFS-Stored: false, and the reservation
+            // settles without a stored row (plan §5 Scenario 5).
+            eprintln!("warning: could not store response and settle: {e}");
+            stored_header = "false".to_string();
+            match state.ledger.settle_without_response(&reservation, cost) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    eprintln!("warning: ledger row stays reserved after settle failure: {e}");
+                    SettleOutcome::Unknown
+                }
+            }
+        }
+    };
+    let charge = match outcome {
+        SettleOutcome::Settled(amount) => amount,
+        SettleOutcome::Unknown => max_cost, // counted in full until reconciled
+    };
+    let remaining = state
+        .ledger
+        .budget_remaining(project)
+        .unwrap_or(MicroUsd::ZERO);
+    json_body(
+        StatusCode::from_u16(reply.http_status).unwrap_or(StatusCode::BAD_GATEWAY),
+        reply.body,
+        [
+            ("X-DFS-Cache", "miss".to_string()),
+            ("X-DFS-Called-At", called_at),
+            ("X-DFS-Charge-USD", charge.to_usd_string()),
+            ("X-DFS-Budget-Remaining-USD", remaining.to_usd_string()),
+            ("X-DFS-Stored", stored_header),
+        ]
+        .into(),
     )
+}
+
+/// Set `tag` on the task object (plan §6.2: the proxy owns the field).
+fn set_task_tag(task: &Value, tag: &str) -> Value {
+    let mut task = task.clone();
+    if let Value::Object(map) = &mut task {
+        map.insert("tag".to_string(), Value::String(tag.to_string()));
+    }
+    task
+}
+
+/// The response's top-level `cost` (plan §4: settle replaces the
+/// reservation with the actual cost reported there). `None` when the body is
+/// not JSON or has no numeric `cost` (EC-04).
+fn top_level_cost(body: &[u8]) -> Option<MicroUsd> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    parsed
+        .get("cost")?
+        .as_number()
+        .and_then(|n| MicroUsd::from_json_number(n).ok())
+}
+
+/// A hit: the original body with `X-DFS-Charge-USD: 0.000000` (§14.1).
+fn hit_response(ledger: &Ledger, project: &str, hit: crate::store::StoredResponse) -> Response {
+    let remaining = ledger
+        .budget_remaining(project)
+        .unwrap_or_else(|_| ledger.budgets().account());
+    json_body(
+        StatusCode::OK,
+        hit.body.into(),
+        [
+            ("X-DFS-Cache", "hit".to_string()),
+            ("X-DFS-Called-At", hit.called_at),
+            ("X-DFS-Charge-USD", "0.000000".to_string()),
+            ("X-DFS-Budget-Remaining-USD", remaining.to_usd_string()),
+            ("X-DFS-Stored", "true".to_string()),
+        ]
+        .into(),
+    )
+}
+
+/// 402 `budget_exceeded`, naming which budget and when it resets (§14.4).
+fn budget_refusal_response(refusal: &crate::ledger::LedgerError) -> Response {
+    let message = match refusal {
+        crate::ledger::LedgerError::BudgetExhausted(r) => match r.kind {
+            BudgetKind::Account => format!(
+                "the account monthly budget is exhausted; it resets at {}",
+                r.resets_at
+            ),
+            BudgetKind::Project => format!(
+                "the monthly budget for this project is exhausted; it resets at {}",
+                r.resets_at
+            ),
+        },
+        other => format!("reservation refused: {other}"),
+    };
+    proxy_error(StatusCode::PAYMENT_REQUIRED, "budget_exceeded", &message)
+}
+
+async fn read_body_limited(body: Body) -> Result<Bytes, Response> {
+    match axum::body::to_bytes(body, BODY_LIMIT).await {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(proxy_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "request body is above 1 MiB",
+        )),
+    }
 }
 
 async fn free_call_live(
@@ -155,7 +433,7 @@ async fn free_call(
             json_body(
                 StatusCode::from_u16(reply.http_status).unwrap_or(StatusCode::BAD_GATEWAY),
                 body,
-                [],
+                Vec::new(),
             )
         }
         Err(e) => upstream_error_response(&e),
@@ -171,15 +449,9 @@ async fn sandbox_call(
     // Bodies above 1 MiB are refused with the §14.4 shape (413
     // body_too_large). Reading is bounded here rather than by an extractor
     // default limit, so the error is a proxy error, not a plain rejection.
-    let body: Bytes = match axum::body::to_bytes(body, BODY_LIMIT).await {
+    let body: Bytes = match read_body_limited(body).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return proxy_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body_too_large",
-                "request body is above 1 MiB",
-            );
-        }
+        Err(response) => return response,
     };
     // The registered route is /sandbox + the configured upstream path.
     let upstream_path = matched
@@ -224,10 +496,10 @@ async fn sandbox_call(
         return json_body(
             StatusCode::OK,
             hit.body.into(),
-            [
-                ("X-DFS-Cache", "hit"),
-                ("X-DFS-Called-At", hit.called_at.as_str()),
-                ("X-DFS-Stored", "true"),
+            vec![
+                ("X-DFS-Cache", "hit".to_string()),
+                ("X-DFS-Called-At", hit.called_at),
+                ("X-DFS-Stored", "true".to_string()),
             ],
         );
     }
@@ -250,21 +522,22 @@ async fn sandbox_call(
                 reusable: inspection.reusable,
                 body: &reply.body,
             };
-            let mut stored_header = "true";
+            let mut stored_header = "true".to_string();
             if let Err(e) = state.store.insert(&row) {
                 // The caller still gets the body; the failure is loud
                 // (Scenario 5 keeps serving, storage problems are visible).
                 eprintln!("warning: could not store response: {e}");
-                stored_header = "false";
+                stored_header = "false".to_string();
             }
             json_body(
                 StatusCode::from_u16(reply.http_status).unwrap_or(StatusCode::BAD_GATEWAY),
                 reply.body,
                 [
-                    ("X-DFS-Cache", "miss"),
-                    ("X-DFS-Called-At", called_at.as_str()),
+                    ("X-DFS-Cache", "miss".to_string()),
+                    ("X-DFS-Called-At", called_at),
                     ("X-DFS-Stored", stored_header),
-                ],
+                ]
+                .into(),
             )
         }
         Err(e) => upstream_error_response(&e),
@@ -375,11 +648,7 @@ fn proxy_error(status: StatusCode, code: &str, message: &str) -> Response {
     response
 }
 
-fn json_body<const N: usize>(
-    status: StatusCode,
-    body: Bytes,
-    headers: [(&'static str, &str); N],
-) -> Response {
+fn json_body(status: StatusCode, body: Bytes, headers: Vec<(&'static str, String)>) -> Response {
     let mut response = Response::new(axum::body::Body::from(body));
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -389,7 +658,7 @@ fn json_body<const N: usize>(
     for (name, value) in headers {
         if let (Ok(name), Ok(value)) = (
             header::HeaderName::from_bytes(name.as_bytes()),
-            header::HeaderValue::from_str(value),
+            header::HeaderValue::from_str(&value),
         ) {
             response.headers_mut().insert(name, value);
         }

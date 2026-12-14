@@ -29,7 +29,7 @@ Every configured endpoint is registered twice: `/v3/<path>` (live) and `/sandbox
 
 Two deliberate refusals, not omissions:
 
-- **Live paid routes refuse** (403 `endpoint_not_allowed`) until the ledger bead turns them on. Plan §3 requires a committed ledger reservation before any paid request; without the ledger there is no way to write one, so this build has no code path that sends a live paid request. The ledger bead's own description says live paid routes are "turned on through this path only".
+- **Live paid routes refuse** (403 `endpoint_not_allowed`) until the ledger bead turns them on. Plan §3 requires a committed ledger reservation before any paid request; without the ledger there is no way to write one, so this build has no code path that sends a live paid request. The ledger bead's own description says live paid routes are "turned on through this path only". *(Landed since: live paid routes are now served through the ledger — see [ledger-and-budgets.md](ledger-and-budgets.md).)*
 - **Free endpoints never store or charge.** `GET /v3/appendix/user_data` (and `/sandbox/v3/appendix/user_data`) forwards with the injected credential, removes `login` from the response wherever it appears (plan §13.1), and writes no row. Since `max_cost_usd = "0"` is not a paid request, no reservation is needed. The `X-DFS-*` response headers are left off free responses; the reuse bead owns those headers.
 
 ## Money

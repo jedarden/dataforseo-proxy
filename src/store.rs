@@ -4,12 +4,18 @@
 //! recorded in `PRAGMA user_version`; this binary refuses a database newer
 //! than it knows. Bodies are stored gzip-compressed with the SHA-256 of the
 //! original bytes, and served bytes are verified against that hash before a
-//! hit is returned. SQLite runs in WAL mode behind a single mutexed
-//! connection; Phase 0 is sandbox-only, so no ledger row is written (EC-14).
+//! hit is returned.
+//!
+//! SQLite runs in WAL mode behind a single mutexed connection (plan §6.3).
+//! The connection is owned by [`Db`] and shared with [`crate::ledger`], so
+//! storing a response and settling its cost can be **one transaction**
+//! (plan §6.4): `crate::ledger::Ledger` takes the same lock, inserts the
+//! response row and updates the ledger row between one `BEGIN IMMEDIATE`
+//! and its `COMMIT`.
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -19,7 +25,10 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_responses.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_responses.sql"),
+    include_str!("../migrations/0002_ledger.sql"),
+];
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -50,9 +59,44 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// The SQLite database: one write connection behind a mutex (plan §6.3).
+/// Shared by [`Store`] and [`crate::ledger::Ledger`] so a response insert
+/// and its settlement share one transaction.
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
+}
+
+impl Db {
+    /// Open (creating if needed), apply pragmas and run forward-only
+    /// migrations. `foreign_keys` is ON from here on: migration 0001's
+    /// `responses.ledger_id` reference points at the ledger table migration
+    /// 0002 creates, and both inserts happen in the ledger's transaction.
+    pub fn open(path: &Path) -> Result<Arc<Self>, StoreError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        migrate(&conn)?;
+        Ok(Arc::new(Db {
+            conn: Mutex::new(conn),
+        }))
+    }
+
+    /// The single write connection. Callers hold the guard for one logical
+    /// operation (a statement or a whole transaction) and must not nest.
+    pub fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().expect("database mutex is never poisoned")
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
-    inner: Arc<Inner>,
+    db: Arc<Db>,
     reuse_window: Duration,
 }
 
@@ -60,10 +104,6 @@ impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Store").finish_non_exhaustive()
     }
-}
-
-struct Inner {
-    conn: Mutex<Connection>,
 }
 
 /// A response to store. `body` holds the exact bytes the upstream sent;
@@ -121,33 +161,24 @@ fn gzip_decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
 
 impl Store {
     pub fn open(path: &Path, reuse_days: u64) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // rusqlite's bundled SQLite compiles in SQLITE_DEFAULT_FOREIGN_KEYS=1,
-        // so enforcement must be turned off explicitly: the responses.ledger_id
-        // reference points at a table Phase 0 does not create, and enforcing
-        // it would fail every sandbox insert. The ledger bead enables the
-        // pragma in the same change that creates the ledger table. Sandbox
-        // rows carry ledger_id NULL until then (EC-14).
-        conn.pragma_update(None, "foreign_keys", "OFF")?;
-        migrate(&conn)?;
+        let db = Db::open(path)?;
         Ok(Self {
-            inner: Arc::new(Inner {
-                conn: Mutex::new(conn),
-            }),
+            db,
             reuse_window: Duration::from_secs(reuse_days.saturating_mul(86_400)),
         })
+    }
+
+    /// The shared database, so the ledger can write its rows and, in one
+    /// transaction with them, the response row (plan §6.4).
+    pub fn db(&self) -> Arc<Db> {
+        Arc::clone(&self.db)
     }
 
     /// Newest reusable response for the key, inside the reuse window (§8.3
     /// invariant 3, EC-07). A future-dated or expired row is not reusable;
     /// served bytes are verified against the stored hash.
     pub fn find_reusable(&self, key: &str) -> Option<StoredResponse> {
-        let conn = self
-            .inner
-            .conn
-            .lock()
-            .expect("store mutex is never poisoned");
+        let conn = self.db.connection();
         let row = conn
             .query_row(
                 "SELECT called_at, body_sha256, body_gz FROM responses
@@ -198,65 +229,76 @@ impl Store {
         })
     }
 
-    /// Insert one response. The insert is a single statement; storing the
-    /// body and settling its cost will share one transaction once the ledger
-    /// exists (plan §6.4). A duplicate provider id (impossible in normal
-    /// flow, guarded anyway) is stored with a NULL id rather than lost.
+    /// Insert one response. Sandbox rows (no ledger row) use this path;
+    /// paid responses are inserted by [`crate::ledger`] in the same
+    /// transaction as their settlement. A duplicate provider id (impossible
+    /// in normal flow, guarded anyway) is stored with a NULL id rather than
+    /// lost.
     pub fn insert(&self, row: &NewResponse) -> Result<(), StoreError> {
-        let body_gz = gzip_compress(row.body).map_err(StoreError::Io)?;
-        let conn = self
-            .inner
-            .conn
-            .lock()
-            .expect("store mutex is never poisoned");
-        let write = |provider_id: Option<&str>, body_gz: &[u8]| -> Result<usize, rusqlite::Error> {
-            conn.execute(
-                "INSERT INTO responses
-                 (ledger_id, provider_id, request_key, endpoint, project, request_json,
-                  called_at, http_status, reusable, body_gz, body_sha256)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                rusqlite::params![
-                    row.ledger_id,
-                    provider_id,
-                    row.request_key,
-                    row.endpoint,
-                    row.project,
-                    row.request_json,
-                    row.called_at,
-                    i64::from(row.http_status),
-                    i64::from(row.reusable),
-                    body_gz,
-                    hex_sha256(row.body),
-                ],
-            )
-        };
-        match write(row.provider_id, &body_gz) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let unique_conflict = matches!(
-                    &e,
-                    rusqlite::Error::SqliteFailure(inner, _)
-                        if inner.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-                );
-                if unique_conflict && row.provider_id.is_some() {
-                    write(None, &body_gz)
-                        .map(|_| ())
-                        .map_err(StoreError::Sqlite)
-                } else {
-                    Err(StoreError::Sqlite(e))
-                }
-            }
-        }
+        let (body_gz, body_sha256) = prepare_body(row.body).map_err(StoreError::Io)?;
+        let conn = self.db.connection();
+        insert_on(&conn, row, &body_gz, &body_sha256).map_err(StoreError::Sqlite)
     }
 
     /// `/ready` checks the database is readable (plan §13.3).
     pub fn is_readable(&self) -> bool {
-        let conn = self
-            .inner
-            .conn
-            .lock()
-            .expect("store mutex is never poisoned");
+        let conn = self.db.connection();
         conn.query_row("SELECT 1", [], |_| Ok(())).is_ok()
+    }
+}
+
+/// Compress a response body for storage and hash the original bytes.
+/// `(gzip bytes, sha-256 hex)`. Used by [`Store::insert`] and by
+/// [`crate::ledger`] inside its store-and-settle transaction.
+pub(crate) fn prepare_body(body: &[u8]) -> std::io::Result<(Vec<u8>, String)> {
+    let gz = gzip_compress(body)?;
+    Ok((gz, hex_sha256(body)))
+}
+
+/// Insert one response row on an open connection (transaction-neutral: the
+/// caller decides the transaction). A duplicate provider id is stored with a
+/// NULL id rather than lost.
+pub(crate) fn insert_on(
+    conn: &Connection,
+    row: &NewResponse,
+    body_gz: &[u8],
+    body_sha256: &str,
+) -> Result<(), rusqlite::Error> {
+    let write = |provider_id: Option<&str>| -> Result<usize, rusqlite::Error> {
+        conn.execute(
+            "INSERT INTO responses
+             (ledger_id, provider_id, request_key, endpoint, project, request_json,
+              called_at, http_status, reusable, body_gz, body_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                row.ledger_id,
+                provider_id,
+                row.request_key,
+                row.endpoint,
+                row.project,
+                row.request_json,
+                row.called_at,
+                i64::from(row.http_status),
+                i64::from(row.reusable),
+                body_gz,
+                body_sha256,
+            ],
+        )
+    };
+    match write(row.provider_id) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let unique_conflict = matches!(
+                &e,
+                rusqlite::Error::SqliteFailure(inner, _)
+                    if inner.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            );
+            if unique_conflict && row.provider_id.is_some() {
+                write(None).map(|_| ())
+            } else {
+                Err(e)
+            }
+        }
     }
 }
 

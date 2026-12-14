@@ -11,14 +11,15 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 
 ## Status
 
-**The walking skeleton plus configuration and request validation are in.**
+**The walking skeleton plus configuration, request validation and the ledger are in.**
 
 - The configured endpoint list (§13.1 of [the plan](docs/plan/plan.md)) is registered as exact-match routes: `POST /sandbox/v3/<endpoint>` forwards to the sandbox at no cost, stores the exact response body in SQLite, and replays it when the same request comes again (`X-DFS-Cache: miss` then `hit`). `GET /v3/appendix/user_data` (and its `/sandbox` twin) is forwarded with `login` removed and never stored.
-- Live paid routes (`POST /v3/<endpoint>`) are registered but refuse until the ledger lands — the plan forbids a paid request without a committed reservation, so this build has no code path that makes one.
+- Live paid routes (`POST /v3/<endpoint>`) are served through the ledger, and only through it: the proxy looks for a reusable stored answer first, then reserves against the account and project budgets in one `BEGIN IMMEDIATE` transaction, replaces the caller's task `tag` with `dfs-proxy:<project>:<call_id>`, calls upstream, and stores the response and settles the reservation in one transaction. A call that would pass either budget is refused with 402 `budget_exceeded` and never reaches upstream. An identical request arriving together shares the first caller's paid call (per-key single-flight).
+- A kill between reserve and settle loses nothing: leftover reservations become `unknown` at startup and count in full until reconciliation corrects them; a second process on the same database refuses to start (exclusive lock). `tests/crash.rs` proves both.
 - Configuration is TOML (`deploy/example/config.toml`) with `DFS_*` overrides; unknown keys and invalid values stop startup with the key name. `check-config` prints the effective configuration.
 - Money is integer micro-dollars parsed from the JSON number's text and rounded up (plan §6.4).
 
-Budgets, the ledger, reconciliation, backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
+Reconciliation, backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
 
 ### Try it
 

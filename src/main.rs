@@ -4,7 +4,7 @@
 //! stored responses, replay on a repeated request. Budgets, ledger,
 //! reconciliation, backup and deployment are later phases.
 
-use dataforseo_proxy::{config, http, store, upstream};
+use dataforseo_proxy::{config, http, ledger, store, upstream};
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -246,15 +246,37 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             credential,
         )
         .map_err(|e| RunError::Failed(format!("cannot build upstream client: {e}")))?;
+        // One process is the only writer (plan §6.3): a second instance on
+        // the same database refuses to start.
+        let exclusive_lock = ledger::ExclusiveLock::acquire(&flags.db).map_err(RunError::Failed)?;
         let store = store::Store::open(&flags.db, settings.reuse.default_days).map_err(|e| {
             RunError::Failed(format!("cannot open database {}: {e}", flags.db.display()))
         })?;
+        let budgets = ledger::Budgets::from_settings(&settings.budget)
+            .map_err(|e| RunError::Config(config::ConfigError(format!("budget: {e}"))))?;
+        let ledger = ledger::Ledger::new(store.db(), budgets);
+        // Crash recovery (plan §8.2): reservations left by a killed process
+        // become `unknown` and still count in full until reconciliation.
+        match ledger.convert_leftover_reservations() {
+            Ok(0) => {}
+            Ok(n) => eprintln!(
+                "startup: converted {n} leftover reservation(s) to unknown; \
+                 reconciliation will correct them"
+            ),
+            Err(e) => {
+                return Err(RunError::Failed(format!(
+                    "cannot convert leftover reservations: {e}"
+                )));
+            }
+        }
         let endpoint_routes = settings.endpoint_routes().map_err(RunError::Config)?;
 
         let state = http::AppState {
             store,
+            ledger,
             upstream,
             endpoints: Arc::new(endpoint_routes),
+            inflight: Arc::new(http::KeyLocks::default()),
         };
         let listener = tokio::net::TcpListener::bind(&settings.server.bind)
             .await
@@ -265,6 +287,8 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
                 .local_addr()
                 .map_err(|e| RunError::Failed(format!("cannot read bound address: {e}")))?
         );
+        // The exclusive lock is held for the process lifetime.
+        let _hold_lock = exclusive_lock;
         axum::serve(listener, http::router(state))
             .await
             .map_err(|e| RunError::Failed(format!("server stopped: {e}")))

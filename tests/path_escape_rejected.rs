@@ -14,14 +14,10 @@ async fn path_escape_rejected() {
     let fake = fake_upstream().await;
     let app = spawn_app(&fake).await;
 
-    // Each path here resolves (or passes through) to something that is not
-    // an exact configured route. The HTTP client normalizes dot segments
-    // before sending, which is part of the point: what arrives must match a
-    // configured route exactly, and none of these do.
+    // Each path here arrives (or passes through) as something that is not
+    // an exact configured route. Encoded dot segments arrive literally;
+    // nothing else matches either. None of these may reach upstream.
     let escapes = [
-        // Dot segments resolve to the live host kind, which refuses paid calls.
-        "/sandbox/../v3/serp/google/organic/live/advanced",
-        "/health/../v3/serp/google/organic/live/advanced",
         // Encoded dot segments arrive literally and match nothing.
         "/sandbox/v3/%2e%2e/serp/google/organic/live/advanced",
         "/sandbox/v3/serp%2fgoogle/organic/live/advanced",
@@ -61,6 +57,44 @@ async fn path_escape_rejected() {
         fake.calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "only the legitimate call reached upstream"
+    );
+}
+
+/// Dot segments are normalized away by the HTTP client before the request
+/// is sent, so `/sandbox/../v3/<configured live endpoint>` arrives as the
+/// configured live route itself — which is now served through the ledger.
+/// The escape guarantee is unaffected: what arrives must still be an exact
+/// configured route, and normalization can only ever land on one of those,
+/// never invent one.
+#[tokio::test]
+async fn dot_segments_normalize_to_the_exact_configured_route() {
+    let fake = fake_upstream().await;
+    let app = spawn_app(&fake).await;
+
+    for (path, expected_cache) in [
+        ("/sandbox/../v3/serp/google/organic/live/advanced", "miss"),
+        ("/health/../v3/serp/google/organic/live/advanced", "hit"),
+    ] {
+        let response = post_json(app.addr, path, &serp_task(true)).await;
+        let status = response.status().as_u16();
+        assert_eq!(
+            status, 200,
+            "path {path} normalizes to the configured live route, got {status}"
+        );
+        let cache = response
+            .headers()
+            .get("X-DFS-Cache")
+            .map(|v| v.to_str().expect("ascii").to_string())
+            .unwrap_or_else(|| "<absent>".to_string());
+        assert_eq!(cache, expected_cache, "path {path}");
+    }
+    // Both paths normalize to the same live route and the same request key:
+    // the first paid upstream once (miss), the second was a hit and reached
+    // upstream never. No path escaped the configured route list.
+    assert_eq!(
+        fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly the one legitimate upstream call"
     );
 }
 

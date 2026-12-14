@@ -150,11 +150,30 @@ impl Upstream {
         path: &str,
         body: Bytes,
     ) -> Result<UpstreamReply, UpstreamError> {
+        self.call(HostKind::Sandbox, path, body).await
+    }
+
+    /// POST one paid call to the live host. Only the ledger's paid path may
+    /// reach this (plan §3: no paid request without a committed reservation).
+    pub async fn call_live(&self, path: &str, body: Bytes) -> Result<UpstreamReply, UpstreamError> {
+        self.call(HostKind::Live, path, body).await
+    }
+
+    async fn call(
+        &self,
+        kind: HostKind,
+        path: &str,
+        body: Bytes,
+    ) -> Result<UpstreamReply, UpstreamError> {
         let credential = match self.inner.credential.as_ref() {
             Some(c) => c,
             None => return Err(UpstreamError::CredentialMissing),
         };
-        let url = format!("{}{}", self.inner.sandbox_base, path);
+        let base = match kind {
+            HostKind::Live => &self.inner.live_base,
+            HostKind::Sandbox => &self.inner.sandbox_base,
+        };
+        let url = format!("{base}{path}");
         let response = self
             .inner
             .client

@@ -140,21 +140,33 @@ pub fn endpoint_routes(settings: &Settings) -> Arc<Vec<dataforseo_proxy::config:
 /// Spawn the real application server against `fake`, with a fresh store.
 pub async fn spawn_app(fake: &FakeUpstream) -> TestApp {
     let settings = fake_settings(fake);
+    spawn_app_with_settings(&settings).await
+}
+
+/// Spawn the real application server with explicit settings, so tests can
+/// control budgets, the endpoint list and which upstream the hosts point at
+/// (plan §5 Scenario 2). The settings' upstream bases are used as given.
+pub async fn spawn_app_with_settings(settings: &Settings) -> TestApp {
     let store_dir = tempfile::tempdir().expect("temp dir for store");
     let store = Store::open(
         &store_dir.path().join("test.db"),
         settings.reuse.default_days,
     )
     .expect("open store");
+    let budgets =
+        dataforseo_proxy::ledger::Budgets::from_settings(&settings.budget).expect("budgets");
+    let ledger = dataforseo_proxy::ledger::Ledger::new(store.db(), budgets);
     let state = AppState {
         store,
+        ledger,
         upstream: Upstream::new(
             settings.upstream.sandbox_base.clone(),
             settings.upstream.live_base.clone(),
             Some(credential()),
         )
         .expect("build upstream"),
-        endpoints: endpoint_routes(&settings),
+        endpoints: endpoint_routes(settings),
+        inflight: Arc::new(dataforseo_proxy::http::KeyLocks::default()),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -219,6 +231,33 @@ pub async fn get_json(addr: SocketAddr, path: &str) -> reqwest::Response {
             reqwest::header::AUTHORIZATION,
             "Basic ZXhhbXBsZS1wcm9qZWN0Og==",
         ) // example-project:
+        .send()
+        .await
+        .expect("test request")
+}
+
+/// POST a JSON body to a live route, declaring `project` as the Basic
+/// username (plan §14.1: the project is the username; the password part is
+/// ignored). Used by the paid-path tests.
+pub async fn get_post_with_auth(
+    addr: SocketAddr,
+    path: &str,
+    body: &serde_json::Value,
+    project: &str,
+) -> reqwest::Response {
+    use base64::Engine as _;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("test client");
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{project}:ignored-password"));
+
+    client
+        .post(format!("http://{addr}{path}"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::AUTHORIZATION, format!("Basic {encoded}"))
+        .body(serde_json::to_vec(body).expect("serialize body"))
         .send()
         .await
         .expect("test request")
@@ -289,4 +328,15 @@ pub fn serp_task(keyword_order_first: bool) -> Value {
             "keyword": "example keyword"
         }])
     }
+}
+
+/// A ledger with the settings' budgets, for tests that build `AppState` by
+/// hand.
+pub fn ledger_for(
+    store: &dataforseo_proxy::store::Store,
+    settings: &Settings,
+) -> dataforseo_proxy::ledger::Ledger {
+    let budgets =
+        dataforseo_proxy::ledger::Budgets::from_settings(&settings.budget).expect("budgets");
+    dataforseo_proxy::ledger::Ledger::new(store.db(), budgets)
 }

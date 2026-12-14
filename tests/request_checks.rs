@@ -119,11 +119,14 @@ async fn endpoints_off_the_configuration_are_refused() {
     let app = spawn_app(&fake).await;
 
     for path in [
-        // Live paid routes refuse until the ledger turns them on (plan §3).
-        "/v3/serp/google/organic/live/advanced",
+        // Live paid routes are served (through the ledger), so only paths
+        // that are genuinely off the list refuse: wrong engine, wrong host
+        // kind for the family, wrong version, traversal.
+        "/v3/serp/bing/organic/live/advanced",
         // Everything else is simply not in the configuration.
         "/sandbox/v3/serp/bing/organic/live/advanced",
         "/sandbox/v3/dataforseo_labs/google/nonexistent/live",
+        "/v2/serp/google/organic/live/advanced",
         "/sandbox/../etc/passwd",
     ] {
         let response = post_json(app.addr, path, &serp_task(true)).await;
@@ -370,6 +373,7 @@ async fn missing_credential_stops_upstream_but_keeps_hits() {
     )
     .expect("open store");
     let state = dataforseo_proxy::http::AppState {
+        ledger: common::ledger_for(&store, &no_credential),
         store,
         upstream: dataforseo_proxy::upstream::Upstream::new(
             format!("http://{}", fake.addr),
@@ -378,6 +382,7 @@ async fn missing_credential_stops_upstream_but_keeps_hits() {
         )
         .expect("build upstream"),
         endpoints: common::endpoint_routes(&no_credential),
+        inflight: std::sync::Arc::new(dataforseo_proxy::http::KeyLocks::default()),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -412,6 +417,7 @@ async fn unreachable_sandbox_maps_to_502() {
     )
     .expect("open store");
     let state = dataforseo_proxy::http::AppState {
+        ledger: common::ledger_for(&store, &settings),
         store,
         upstream: dataforseo_proxy::upstream::Upstream::new(
             "http://127.0.0.1:1".to_string(), // nothing listens here
@@ -420,6 +426,7 @@ async fn unreachable_sandbox_maps_to_502() {
         )
         .expect("build upstream"),
         endpoints: common::endpoint_routes(&settings),
+        inflight: std::sync::Arc::new(dataforseo_proxy::http::KeyLocks::default()),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

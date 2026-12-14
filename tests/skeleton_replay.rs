@@ -156,6 +156,7 @@ async fn failed_upstream_task_is_stored_but_never_reused() {
     )
     .expect("open store");
     let state = dataforseo_proxy::http::AppState {
+        ledger: common::ledger_for(&store, &settings),
         store,
         upstream: dataforseo_proxy::upstream::Upstream::new(
             settings.upstream.sandbox_base.clone(),
@@ -164,6 +165,7 @@ async fn failed_upstream_task_is_stored_but_never_reused() {
         )
         .expect("build upstream"),
         endpoints: common::endpoint_routes(&settings),
+        inflight: std::sync::Arc::new(dataforseo_proxy::http::KeyLocks::default()),
     };
     let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
