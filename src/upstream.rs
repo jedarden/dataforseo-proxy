@@ -51,6 +51,27 @@ pub struct Credential {
     password: Secret,
 }
 
+/// The credential's standing (plan §14.2 `/v1/status`, §13.3, EC-09).
+/// `Rejected` is what DataForSEO's HTTP 401 recorded; `Missing` means the
+/// files are absent or unreadable. `/ready` stays 200 in both — stored
+/// answers keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialState {
+    Missing,
+    Rejected,
+    Ok,
+}
+
+impl CredentialState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialState::Missing => "missing",
+            CredentialState::Rejected => "rejected",
+            CredentialState::Ok => "ok",
+        }
+    }
+}
+
 fn read_credential_file(path: &Path, what: &str) -> Result<String, UpstreamError> {
     let bytes = std::fs::read(path)
         .map_err(|e| UpstreamError::CredentialUnreadable(format!("{what}: {e}")))?;
@@ -88,11 +109,11 @@ struct Inner {
     sandbox_base: String,
     live_base: String,
     client: reqwest::Client,
-    credential: RwLock<CredentialState>,
+    credential: RwLock<CredentialHolder>,
 }
 
 /// The credential in use and whether DataForSEO has rejected it (EC-09).
-struct CredentialState {
+struct CredentialHolder {
     credential: Option<Arc<Credential>>,
     rejected: bool,
     /// Bumped on every change, so a late 401 for an old credential does not
@@ -175,7 +196,7 @@ impl Upstream {
                 sandbox_base,
                 live_base,
                 client,
-                credential: RwLock::new(CredentialState {
+                credential: RwLock::new(CredentialHolder {
                     credential: credential.map(Arc::new),
                     rejected: false,
                     generation: 0,
@@ -187,11 +208,21 @@ impl Upstream {
     /// A credential is loaded and DataForSEO has not rejected it: the
     /// condition for sending a paid call (EC-09, `dfs_credential_ok`).
     pub fn credential_ok(&self) -> bool {
-        let state = self.state();
-        state.credential.is_some() && !state.rejected
+        self.credential_state() == CredentialState::Ok
     }
 
-    fn state(&self) -> std::sync::RwLockReadGuard<'_, CredentialState> {
+    /// The credential state for `/v1/status` and `/metrics` (plan §14.2,
+    /// §13.3, EC-09). Names the state only, never any value.
+    pub fn credential_state(&self) -> CredentialState {
+        let state = self.state();
+        match (&state.credential, state.rejected) {
+            (None, _) => CredentialState::Missing,
+            (Some(_), true) => CredentialState::Rejected,
+            (Some(_), false) => CredentialState::Ok,
+        }
+    }
+
+    fn state(&self) -> std::sync::RwLockReadGuard<'_, CredentialHolder> {
         self.inner
             .credential
             .read()

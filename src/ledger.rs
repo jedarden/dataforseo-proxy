@@ -137,6 +137,13 @@ impl Budgets {
             .copied()
             .unwrap_or(self.project_default)
     }
+
+    /// The configured per-project overrides, sorted (plan §13.1). Projects
+    /// without an entry use the default; `/metrics` lists this so every
+    /// overridden project has a budget series.
+    pub fn project_names(&self) -> Vec<String> {
+        self.projects.keys().cloned().collect()
+    }
 }
 
 /// A committed reservation: the ledger row exists and counts its reserved
@@ -478,6 +485,41 @@ impl Ledger {
             Some(project),
         )?))
     }
+
+    /// Counted spend for one `YYYY-MM` month, whole account and per project,
+    /// in the same terms the budget checks use (plan §7.1, §14.2): the sum
+    /// of `COALESCE(cost_uusd, reserved_uusd)` over rows created in the
+    /// month, every state. This is what `GET /v1/spend` and `/metrics`
+    /// report, so they add up to the ledger by construction.
+    pub fn month_report(&self, month: &str) -> Result<MonthSpend, LedgerError> {
+        let conn = self.db.connection();
+        let mut stmt = conn.prepare(
+            "SELECT project, COALESCE(SUM(COALESCE(cost_uusd, reserved_uusd)), 0)
+             FROM ledger WHERE substr(created_at, 1, 7) = ?1
+             GROUP BY project ORDER BY project",
+        )?;
+        let projects = stmt
+            .query_map(rusqlite::params![month], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    MicroUsd::from_micro(r.get::<_, i64>(1)?),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = month_spend_on(&conn, month, None)?;
+        Ok(MonthSpend {
+            total: MicroUsd::from_micro(total),
+            projects,
+        })
+    }
+}
+
+/// Counted spend for one month (plan §14.2): the account total and each
+/// project's own total. The project totals add up to the account total.
+#[derive(Debug, Clone)]
+pub struct MonthSpend {
+    pub total: MicroUsd,
+    pub projects: Vec<(String, MicroUsd)>,
 }
 
 /// Counted spend (plan §7.1): the sum of `COALESCE(cost_uusd, reserved_uusd)`

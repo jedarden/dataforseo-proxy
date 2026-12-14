@@ -23,7 +23,7 @@ use std::{
 };
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -31,6 +31,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_responses.sql"),
     include_str!("../migrations/0002_ledger.sql"),
+    include_str!("../migrations/0003_hits.sql"),
 ];
 
 #[derive(Debug)]
@@ -212,10 +213,59 @@ pub fn storage_writable(dir: &Path, size_bytes: usize) -> Result<(), std::io::Er
     result
 }
 
+/// One row of `GET /v1/responses` (plan §14.2): the stored metadata without
+/// the body.
+#[derive(Debug, Clone)]
+pub struct ResponseRow {
+    pub id: i64,
+    pub ledger_id: Option<i64>,
+    pub provider_id: Option<String>,
+    pub endpoint: String,
+    pub project: String,
+    pub called_at: String,
+    pub http_status: u16,
+    pub reusable: bool,
+    pub body_sha256: String,
+}
+
+/// `GET /v1/responses/{id}` (plan §14.2): a row plus the original request
+/// and the decompressed, hash-verified body.
+#[derive(Debug, Clone)]
+pub struct ResponseDetail {
+    pub row: ResponseRow,
+    pub request_json: String,
+    pub body: Vec<u8>,
+}
+
+/// The stored responses `/v1/responses` lists: filters, page size, and the
+/// keyset cursor (`before` is the last id seen; rows with a smaller id come
+/// back, newest first).
+#[derive(Debug, Clone, Default)]
+pub struct ResponseQuery<'a> {
+    pub project: Option<&'a str>,
+    pub endpoint: Option<&'a str>,
+    /// Lower bound on `called_at`, compared to the second: a plain date or
+    /// an RFC 3339 timestamp, both fine (fractional seconds are cut).
+    pub since: Option<&'a str>,
+    pub limit: usize,
+    pub before: Option<i64>,
+}
+
+/// What `POST /v1/import` did with one saved response (plan §13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// Stored as a new row; the value is its id.
+    Imported(i64),
+    /// The same response was already stored (same provider task id, or the
+    /// same bytes), so nothing new was written — re-running is safe.
+    AlreadyStored,
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Db>,
     reuse_window: Duration,
+    db_path: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for Store {
@@ -283,6 +333,7 @@ impl Store {
         Ok(Self {
             db,
             reuse_window: Duration::from_secs(reuse_days.saturating_mul(86_400)),
+            db_path: path.to_path_buf(),
         })
     }
 
@@ -407,6 +458,274 @@ impl Store {
         let conn = self.db.connection();
         conn.query_row("SELECT 1", [], |_| Ok(())).is_ok()
     }
+
+    /// The size of the SQLite file plus its WAL and shared-memory companions,
+    /// in bytes — the `dfs_db_bytes` growth signal (plan §7.2: alert at 80%
+    /// of the volume). Files that do not exist count as zero, so a freshly
+    /// checkpointed database reports only its own size.
+    pub fn db_bytes(&self) -> u64 {
+        [wal_path(&self.db_path), shm_path(&self.db_path)]
+            .iter()
+            .chain(std::iter::once(&self.db_path))
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    /// Record one served hit for `/v1/spend` (plan §14.2: hits, money
+    /// saved). A failure here must not fail the hit itself — the answer is
+    /// already on its way to the caller — so callers log and carry on.
+    pub fn record_hit(
+        &self,
+        project: &str,
+        saved_uusd: i64,
+        served_at: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.db.connection();
+        conn.execute(
+            "INSERT INTO hits (served_at, project, saved_uusd) VALUES (?1, ?2, ?3)",
+            rusqlite::params![served_at, project, saved_uusd],
+        )?;
+        Ok(())
+    }
+
+    /// Hit count and saved micro-dollars for one `YYYY-MM` month, per
+    /// project (plan §14.2).
+    pub fn month_hits_by_project(
+        &self,
+        month: &str,
+    ) -> Result<Vec<(String, i64, i64)>, StoreError> {
+        let conn = self.db.connection();
+        let mut stmt = conn.prepare(
+            "SELECT project, COUNT(*), COALESCE(SUM(saved_uusd), 0)
+             FROM hits WHERE substr(served_at, 1, 7) = ?1
+             GROUP BY project ORDER BY project",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![month], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// List stored responses for `/v1/responses` (plan §14.2): newest first,
+    /// keyset-paged with `before`, filtered by project, endpoint and the
+    /// `since` lower bound (compared to the second, see [`ResponseQuery`]).
+    pub fn list_responses(
+        &self,
+        query: &ResponseQuery<'_>,
+    ) -> Result<Vec<ResponseRow>, StoreError> {
+        let mut sql = String::from(
+            "SELECT id, ledger_id, provider_id, endpoint, project, called_at,
+                    http_status, reusable, body_sha256
+             FROM responses WHERE 1=1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(project) = query.project {
+            params.push(Box::new(project.to_string()));
+            sql.push_str(&format!(" AND project = ?{}", params.len()));
+        }
+        if let Some(endpoint) = query.endpoint {
+            params.push(Box::new(endpoint.to_string()));
+            sql.push_str(&format!(" AND endpoint = ?{}", params.len()));
+        }
+        if let Some(since) = query.since {
+            // Compare only to the second: `called_at` carries fractional
+            // seconds of varying length, so raw text order is unreliable.
+            params.push(Box::new(&since[..since.len().min(19)]));
+            sql.push_str(&format!(
+                " AND substr(called_at, 1, 19) >= substr(?{}, 1, 19)",
+                params.len()
+            ));
+        }
+        if let Some(before) = query.before {
+            params.push(Box::new(before));
+            sql.push_str(&format!(" AND id < ?{}", params.len()));
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        params.push(Box::new(query.limit as i64));
+
+        let conn = self.db.connection();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                |r| {
+                    Ok(ResponseRow {
+                        id: r.get(0)?,
+                        ledger_id: r.get(1)?,
+                        provider_id: r.get(2)?,
+                        endpoint: r.get(3)?,
+                        project: r.get(4)?,
+                        called_at: r.get(5)?,
+                        http_status: r.get::<_, i64>(6)? as u16,
+                        reusable: r.get::<_, i64>(7)? != 0,
+                        body_sha256: r.get(8)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// One stored response with its original request and decompressed,
+    /// hash-verified body, for `/v1/responses/{id}` (plan §14.2). A body
+    /// that no longer decompresses or fails its hash is reported as missing,
+    /// like [`Store::find_reusable_in_window`] does — the caller gets 404
+    /// rather than corrupted bytes.
+    pub fn get_response(&self, id: i64) -> Result<Option<ResponseDetail>, StoreError> {
+        let fetched = {
+            let conn = self.db.connection();
+            conn.query_row(
+                "SELECT ledger_id, provider_id, endpoint, project, request_json,
+                        called_at, http_status, reusable, body_gz, body_sha256
+                 FROM responses WHERE id = ?1",
+                rusqlite::params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Vec<u8>>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        let Some((
+            ledger_id,
+            provider_id,
+            endpoint,
+            project,
+            request_json,
+            called_at,
+            http_status,
+            reusable,
+            body_gz,
+            body_sha256,
+        )) = fetched
+        else {
+            return Ok(None);
+        };
+        let body = match gzip_decompress(&body_gz) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!("warning: stored body {id} does not decompress");
+                return Ok(None);
+            }
+        };
+        if hex_sha256(&body) != body_sha256 {
+            eprintln!("warning: stored body {id} fails its SHA-256");
+            return Ok(None);
+        }
+        Ok(Some(ResponseDetail {
+            row: ResponseRow {
+                id,
+                ledger_id,
+                provider_id,
+                endpoint,
+                project,
+                called_at,
+                http_status: http_status as u16,
+                reusable: reusable != 0,
+                body_sha256,
+            },
+            request_json,
+            body,
+        }))
+    }
+
+    /// Store one imported saved response (plan §13.2). Idempotent: a row
+    /// with the same provider task id, or the same body bytes, makes the
+    /// import a no-op (`AlreadyStored`), and so does a concurrent insert of
+    /// the same provider id — the provider task id is unique (plan §13.2).
+    /// Imported rows carry no ledger row (plan §7.1); their original cost
+    /// arrives through reconciliation (§6.2).
+    pub fn import_response(&self, row: &NewResponse<'_>) -> Result<ImportOutcome, StoreError> {
+        let (body_gz, body_sha256) = prepare_body(row.body).map_err(StoreError::Io)?;
+        let conn = self.db.connection();
+        let exists = |sql: &str, value: &str| -> Result<bool, StoreError> {
+            Ok(conn
+                .query_row(sql, rusqlite::params![value], |_| Ok(()))
+                .optional()?
+                .is_some())
+        };
+        if let Some(provider_id) = row.provider_id
+            && exists(
+                "SELECT 1 FROM responses WHERE provider_id = ?1",
+                provider_id,
+            )?
+        {
+            return Ok(ImportOutcome::AlreadyStored);
+        }
+        if exists(
+            "SELECT 1 FROM responses WHERE body_sha256 = ?1",
+            &body_sha256,
+        )? {
+            return Ok(ImportOutcome::AlreadyStored);
+        }
+        let inserted = conn.execute(
+            "INSERT INTO responses
+             (ledger_id, provider_id, request_key, endpoint, project, request_json,
+              called_at, http_status, reusable, body_gz, body_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                row.ledger_id,
+                row.provider_id,
+                row.request_key,
+                row.endpoint,
+                row.project,
+                row.request_json,
+                row.called_at,
+                i64::from(row.http_status),
+                i64::from(row.reusable),
+                body_gz,
+                body_sha256,
+            ],
+        );
+        match inserted {
+            Ok(_) => Ok(ImportOutcome::Imported(conn.last_insert_rowid())),
+            Err(e) => {
+                let unique_conflict = matches!(
+                    &e,
+                    rusqlite::Error::SqliteFailure(inner, _)
+                        if inner.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                );
+                if unique_conflict {
+                    Ok(ImportOutcome::AlreadyStored)
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+}
+
+/// `<database>-wal` and `<database>-shm`, the WAL companions [`Store::db_bytes`]
+/// counts.
+fn wal_path(path: &Path) -> std::path::PathBuf {
+    append_suffix(path, "-wal")
+}
+
+fn shm_path(path: &Path) -> std::path::PathBuf {
+    append_suffix(path, "-shm")
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
 }
 
 /// Compress a response body for storage and hash the original bytes.
@@ -760,5 +1079,180 @@ mod tests {
             .expect("a writable directory accepts the 16 MiB probe");
         storage_writable(&dir.path().join("missing"), 1024)
             .expect_err("a missing directory fails the probe");
+    }
+
+    #[test]
+    fn import_is_idempotent_by_provider_id_and_by_body() {
+        let path = temp_db("import");
+        let store = Store::open(&path, 30).expect("open");
+        let body =
+            br#"{"status_code":20000,"tasks":[{"id":"fake-task-1","status_code":20000}]}"#.to_vec();
+        let called_at = now_rfc3339();
+        let mut row = NewResponse {
+            ledger_id: None,
+            provider_id: Some("fake-task-1"),
+            request_key: "key-live",
+            endpoint: "/v3/serp/google/organic/live/advanced",
+            project: "example-project",
+            request_json: r#"{"tasks":[{"keyword":"example keyword"}]}"#,
+            called_at: &called_at,
+            http_status: 200,
+            reusable: true,
+            body: &body,
+        };
+
+        // First import stores a row and reports its id.
+        let imported = store.import_response(&row).expect("import");
+        assert!(matches!(imported, ImportOutcome::Imported(_)));
+
+        // The same provider id, even in a differently keyed row, is a no-op.
+        row.request_key = "key-other";
+        assert_eq!(
+            store.import_response(&row).expect("re-import"),
+            ImportOutcome::AlreadyStored,
+            "plan §13.2: the provider task id is unique"
+        );
+
+        // The same bytes without any provider id dedupe on the body hash.
+        row.provider_id = None;
+        row.request_key = "key-live";
+        assert_eq!(
+            store.import_response(&row).expect("hash dedupe"),
+            ImportOutcome::AlreadyStored
+        );
+        assert_eq!(count_rows_of(&path, "responses"), 1, "still one row");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn listed_responses_are_newest_first_and_paged_by_before() {
+        let path = temp_db("list");
+        let store = Store::open(&path, 30).expect("open");
+        let body = br#"{"v":1}"#.to_vec();
+        for (key, at) in [
+            ("k-1", "2026-12-01T00:00:00Z"),
+            ("k-2", "2026-12-02T00:00:00Z"),
+            ("k-3", "2026-12-03T00:00:00Z"),
+        ] {
+            store.insert(&sample(key, at, &body)).expect("insert");
+        }
+
+        let all = store
+            .list_responses(&ResponseQuery {
+                limit: 10,
+                ..ResponseQuery::default()
+            })
+            .expect("list");
+        let ids: Vec<i64> = all.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![3, 2, 1], "newest first");
+
+        let page = store
+            .list_responses(&ResponseQuery {
+                limit: 1,
+                before: Some(3),
+                ..ResponseQuery::default()
+            })
+            .expect("page");
+        assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2]);
+
+        let filtered = store
+            .list_responses(&ResponseQuery {
+                project: Some("no-such-project"),
+                limit: 10,
+                ..ResponseQuery::default()
+            })
+            .expect("filter");
+        assert!(filtered.is_empty());
+
+        let since = store
+            .list_responses(&ResponseQuery {
+                since: Some("2026-12-02"),
+                limit: 10,
+                ..ResponseQuery::default()
+            })
+            .expect("since");
+        assert_eq!(since.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3, 2]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_fetched_response_carries_its_request_and_verified_body() {
+        let path = temp_db("detail");
+        let store = Store::open(&path, 30).expect("open");
+        let body = br#"{"v":"detail"}"#.to_vec();
+        store
+            .insert(&sample("k", &now_rfc3339(), &body))
+            .expect("insert");
+
+        let id = store
+            .list_responses(&ResponseQuery {
+                limit: 1,
+                ..ResponseQuery::default()
+            })
+            .expect("list")[0]
+            .id;
+        let detail = store.get_response(id).expect("read").expect("exists");
+        assert_eq!(detail.body, body);
+        assert_eq!(detail.request_json, sample("k", "", &body).request_json);
+        assert_eq!(detail.row.body_sha256, hex_sha256(&body));
+
+        assert!(store.get_response(99_999).expect("read").is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recorded_hits_sum_by_month_and_project() {
+        let path = temp_db("hits");
+        let store = Store::open(&path, 30).expect("open");
+        store
+            .record_hit("demo", 40_000, "2026-12-01T00:00:00Z")
+            .expect("hit 1");
+        store
+            .record_hit("demo", 10_000, "2026-12-05T00:00:00Z")
+            .expect("hit 2");
+        store
+            .record_hit("other-demo", 5_000, "2026-12-05T00:00:00Z")
+            .expect("hit 3");
+        store
+            .record_hit("demo", 1_000, "2026-11-30T23:59:59Z")
+            .expect("last month");
+
+        let rows = store.month_hits_by_project("2026-12").expect("month hits");
+        assert_eq!(
+            rows,
+            vec![
+                ("demo".to_string(), 2, 50_000),
+                ("other-demo".to_string(), 1, 5_000),
+            ]
+        );
+        let empty = store.month_hits_by_project("2025-01").expect("empty month");
+        assert!(empty.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn db_bytes_counts_the_database_and_its_wal() {
+        let path = temp_db("bytes");
+        let store = Store::open(&path, 30).expect("open");
+        let body = br#"{"v":1}"#.to_vec();
+        store
+            .insert(&sample("k", &now_rfc3339(), &body))
+            .expect("insert");
+        let bytes = store.db_bytes();
+        let main = std::fs::metadata(&path).expect("db file").len();
+        assert!(
+            bytes >= main,
+            "db_bytes {bytes} covers the main file {main}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Row count in a store file, for assertions on what import wrote.
+    fn count_rows_of(path: &Path, table: &str) -> usize {
+        let conn = Connection::open(path).expect("open store database");
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .expect("count") as usize
     }
 }

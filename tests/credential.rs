@@ -67,6 +67,7 @@ async fn a_rejected_credential_stops_paid_calls_until_the_files_change() {
             check_every: Duration::from_millis(100),
             ..Schedule::default()
         },
+        Arc::new(dataforseo_proxy::reconcile::ReconcileMetrics::default()),
     ));
 
     let call = |keyword: &'static str| {

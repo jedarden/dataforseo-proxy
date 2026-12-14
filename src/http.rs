@@ -25,21 +25,27 @@
 //! headers on every paid and sandbox answer.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
+use ::time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{MatchedPath, State},
+    extract::{MatchedPath, Path as AxumPath, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base64::Engine as _;
+use flate2::read::GzDecoder;
 use serde_json::{Value, json};
+use std::io::Read as _;
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot},
     time,
@@ -50,9 +56,10 @@ use crate::{
     config::EndpointRoute,
     ledger::{BudgetKind, Ledger, SettleOutcome, crash_point},
     money::MicroUsd,
+    reconcile::ReconcileMetrics,
     request::{self, BodyError, HostKind},
-    store::{NewResponse, Store, now_rfc3339},
-    upstream::{Upstream, UpstreamError},
+    store::{ImportOutcome, NewResponse, ResponseQuery, Store, now_rfc3339},
+    upstream::{CredentialState, Upstream, UpstreamError},
 };
 
 /// Request bodies above 1 MiB are refused (plan §14.4).
@@ -134,6 +141,26 @@ impl Default for UpstreamGate {
     }
 }
 
+/// The in-memory counters `/metrics` exposes (plan §8.1 EC-03). Everything
+/// else on `/metrics` is read live from the ledger, the store and the
+/// upstream client, so a restart loses only these.
+#[derive(Default, Debug)]
+pub struct ProxyMetrics {
+    /// Paid responses whose actual cost exceeded their reservation
+    /// (plan §8.1 EC-03: log the endpoint, count the event).
+    pub cost_over_reservation: AtomicU64,
+}
+
+impl ProxyMetrics {
+    pub fn cost_over_reservation(&self) -> u64 {
+        self.cost_over_reservation.load(Ordering::Relaxed)
+    }
+
+    fn count_over_reservation(&self) {
+        self.cost_over_reservation.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -146,26 +173,221 @@ pub struct AppState {
     /// (plan §13.3: alert when no verified backup in 13 h). Shared even when
     /// backup is unconfigured, so the gauge always exists (0 = never).
     pub backup_metrics: Arc<BackupMetrics>,
+    /// The reconciliation metric the maintenance loop stamps (plan §13.3:
+    /// alert when no successful reconciliation in 13 h; 0 = never).
+    pub reconcile_metrics: Arc<ReconcileMetrics>,
+    /// The EC-03 counter and any other in-memory counters.
+    pub metrics: Arc<ProxyMetrics>,
+    /// `POST /v1/import` exists only while import is enabled (plan §11,
+    /// §13.2); with the default configuration the route answers 404.
+    pub import_enabled: bool,
 }
 
-/// `/metrics` (plan §13.3, §14.2). Prometheus text; the metrics the backup
-/// bead owns live here, later beads add theirs alongside.
-async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    format!(
-        "# HELP dfs_backup_verified_timestamp Unix time (seconds) of the last \
-         backup upload that passed download-and-open verification (plan §13.3); \
-         0 means never.\n\
-         # TYPE dfs_backup_verified_timestamp gauge\n\
-         dfs_backup_verified_timestamp {}\n",
-        state.backup_metrics.verified_timestamp()
-    )
+/// The Prometheus text exposition of the metrics the plan names (plan §13.3,
+/// §14.2, §7.2, §8.1): `dfs_credential_ok`, `dfs_backup_verified_timestamp`,
+/// `dfs_reconcile_last_success_timestamp`, `dfs_db_bytes`,
+/// `dfs_cost_over_reservation_total`, and the spend and budget gauges the
+/// §13.3 alerts compute from ("spend above 80% of the account budget", "any
+/// `external` spend after cutover"). Spend gauges cover the current budget
+/// month, the month the ledger counts.
+async fn metrics(State(state): State<AppState>) -> Response {
+    let month = month_prefix(&now_rfc3339());
+    let spend = state.ledger.month_report(&month).unwrap_or_else(|e| {
+        eprintln!("warning: /metrics cannot read the ledger month spend: {e}");
+        crate::ledger::MonthSpend {
+            total: MicroUsd::ZERO,
+            projects: Vec::new(),
+        }
+    });
+    let mut text = String::new();
+    let credential = state.upstream.credential_state();
+    push_gauge(
+        &mut text,
+        "dfs_credential_ok",
+        "1 when the DataForSEO credential is loaded and accepted (plan §8.1 EC-09; \
+         0 = missing or rejected; /ready stays 200 and stored answers keep working)",
+        u64::from(credential == CredentialState::Ok),
+    );
+    push_gauge(
+        &mut text,
+        "dfs_backup_verified_timestamp",
+        "Unix time (seconds) of the last backup upload that passed download-and-open \
+         verification (plan §13.3); 0 means never.",
+        state.backup_metrics.verified_timestamp(),
+    );
+    push_gauge(
+        &mut text,
+        "dfs_reconcile_last_success_timestamp",
+        "Unix time (seconds) of the last successful reconciliation (plan §13.3: alert \
+         when none in 13 h); 0 means never.",
+        state.reconcile_metrics.last_success_timestamp(),
+    );
+    push_gauge(
+        &mut text,
+        "dfs_db_bytes",
+        "Bytes of the SQLite database file and its WAL companions (plan §7.2 growth \
+         signal; alert at 80% of the volume).",
+        state.store.db_bytes(),
+    );
+    push_counter(
+        &mut text,
+        "dfs_cost_over_reservation_total",
+        "Paid responses whose actual cost exceeded their reservation (plan §8.1 EC-03).",
+        state.metrics.cost_over_reservation(),
+    );
+    push_gauge(
+        &mut text,
+        "dfs_account_month_spend_uusd",
+        "Month-to-date counted spend in micro-dollars, every project and state (plan \
+         §7.1, §13.3: alert above 80% of the account budget).",
+        spend.total.as_micro(),
+    );
+    push_gauge(
+        &mut text,
+        "dfs_account_monthly_budget_uusd",
+        "Configured account monthly budget in micro-dollars (plan §13.1).",
+        state.ledger.budgets().account().as_micro(),
+    );
+    // One spend line per project with rows this month (zero-filled so the
+    // per-project 80% alert has a series); one budget line per project that
+    // has an override or rows.
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+    for (project, amount) in &spend.projects {
+        push_labeled_gauge(
+            &mut text,
+            "dfs_project_month_spend_uusd",
+            "Month-to-date counted spend per project in micro-dollars (plan §13.3: any \
+             spend with project=\"external\" alerts after cutover).",
+            project,
+            amount.as_micro(),
+        );
+        seen.insert(project.clone(), ());
+    }
+    for project in state.ledger.budgets().project_names() {
+        if seen.insert(project.clone(), ()).is_some() {
+            continue;
+        }
+        push_labeled_gauge(
+            &mut text,
+            "dfs_project_month_spend_uusd",
+            "Month-to-date counted spend per project in micro-dollars (plan §13.3: any \
+             spend with project=\"external\" alerts after cutover).",
+            &project,
+            0,
+        );
+    }
+    // Budget lines: every configured override, plus every project with rows
+    // this month at its effective budget (override or default, plan §13.1).
+    let mut budget_projects: BTreeMap<String, MicroUsd> = BTreeMap::new();
+    for project in state.ledger.budgets().project_names() {
+        let budget = state.ledger.budgets().for_project(&project);
+        budget_projects.insert(project, budget);
+    }
+    for (project, _) in &spend.projects {
+        let budget = state.ledger.budgets().for_project(project);
+        budget_projects.insert(project.clone(), budget);
+    }
+    for (project, budget) in budget_projects {
+        push_labeled_gauge(
+            &mut text,
+            "dfs_project_monthly_budget_uusd",
+            "Configured monthly budget per project in micro-dollars: the override, or \
+             the default (plan §13.1).",
+            &project,
+            budget.as_micro(),
+        );
+    }
+    // Prometheus text exposition format, not JSON: scrapers read the
+    // content type to pick their parser (plan §13.3).
+    let mut response = Response::new(Body::from(text));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    response
+}
+
+/// Append one Prometheus gauge line with its HELP and TYPE headers.
+fn push_gauge(text: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
+    text.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+    ));
+}
+
+/// Append one Prometheus counter line with its HELP and TYPE headers.
+fn push_counter(text: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
+    text.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+    ));
+}
+
+/// Append one labeled gauge line, emitting the metric's HELP and TYPE block
+/// only before its first sample.
+fn push_labeled_gauge(text: &mut String, name: &str, help: &str, label: &str, value: i64) {
+    if !text.contains(&format!("# TYPE {name} ")) {
+        text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+    }
+    text.push_str(&format!(
+        "{name}{{project={}}} {value}\n",
+        prometheus_label(label)
+    ));
+}
+
+/// Prometheus label values escape backslash, double quote and newline.
+/// Project names cannot contain any of these (EC-10); imported or future
+/// names still render safely.
+fn prometheus_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `2026-12-14T19:14:07.522Z` → `"2026-12"`: the UTC month prefix the ledger
+/// and the hit table group by (plan §7.1, EC-06).
+fn month_prefix(rfc3339: &str) -> String {
+    rfc3339[..rfc3339.len().min(7)].to_string()
 }
 
 pub fn router(state: AppState) -> Router {
     let mut app = Router::new()
         .route("/health", get(|| async { "ok\n" }))
         .route("/ready", get(ready))
-        .route("/metrics", get(metrics));
+        .route("/metrics", get(metrics))
+        // §14.2 proxy endpoints. These serve operators, not callers: no
+        // Basic username is required (project names are self-declared and
+        // not a security boundary, plan §2).
+        .route("/v1/spend", get(spend_route))
+        .route("/v1/responses", get(responses_route))
+        .route("/v1/responses/{id}", get(response_detail_route))
+        .route("/v1/status", get(status_route));
+    // The import route exists only while import is enabled (plan §11, the
+    // poisoned-stored-answers mitigation): registered as a real handler
+    // then, and as a plain 404 otherwise — with the default configuration
+    // the route is a 404, not a 403 refusal.
+    if state.import_enabled {
+        app = app.route("/v1/import", post(import_route));
+    } else {
+        app = app.route(
+            "/v1/import",
+            post(|| async {
+                proxy_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "import is not enabled; set [import] enabled = true to turn it on",
+                )
+            }),
+        );
+    }
     for endpoint in state.endpoints.iter() {
         if endpoint.max_cost.is_paid() {
             // Paid: the sandbox route answers at no cost; the live route is
@@ -194,6 +416,571 @@ async fn ready(State(state): State<AppState>) -> Response {
             "database is not readable",
         )
     }
+}
+
+/// `GET /v1/spend?month=YYYY-MM` (plan §14.2): the account and per-project
+/// counted spend for the month, each project's budget, and the hits served
+/// with the money they saved. Spend comes from [`Ledger::month_report`] —
+/// the same query the budget checks run — so the report adds up to the
+/// ledger by construction. No month parameter means the current budget
+/// month (EC-06).
+async fn spend_route(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    let params = match parse_query(&uri) {
+        Ok(params) => params,
+        Err(()) => {
+            return invalid_parameter("the query string is malformed");
+        }
+    };
+    let month = match params.get("month") {
+        None => month_prefix(&now_rfc3339()),
+        Some(m) => {
+            if !is_month_prefix(m) {
+                return proxy_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_parameter",
+                    "month must look like YYYY-MM",
+                );
+            }
+            m.clone()
+        }
+    };
+    let report = match state.ledger.month_report(&month) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("warning: /v1/spend cannot read the ledger: {e}");
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "the ledger could not be read",
+            );
+        }
+    };
+    let hits = match state.store.month_hits_by_project(&month) {
+        Ok(hits) => hits,
+        Err(e) => {
+            eprintln!("warning: /v1/spend cannot read the hit table: {e}");
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "the hit table could not be read",
+            );
+        }
+    };
+    let budgets = state.ledger.budgets();
+    let mut per_project: BTreeMap<String, (MicroUsd, i64, i64)> = BTreeMap::new();
+    for (project, amount) in &report.projects {
+        per_project.insert(project.clone(), (*amount, 0, 0));
+    }
+    for (project, count, saved) in hits {
+        let entry = per_project.entry(project).or_insert((MicroUsd::ZERO, 0, 0));
+        entry.1 += count;
+        entry.2 += saved;
+    }
+    let mut projects = Vec::new();
+    for (project, (spend, hits, saved_uusd)) in per_project {
+        let budget = budgets.for_project(&project);
+        projects.push(json!({
+            "project": project,
+            "spend_uusd": spend.as_micro(),
+            "spend_usd": spend.to_usd_string(),
+            "budget_uusd": budget.as_micro(),
+            "budget_usd": budget.to_usd_string(),
+            "hits": hits,
+            "saved_uusd": saved_uusd,
+            "saved_usd": MicroUsd::from_micro(saved_uusd).to_usd_string(),
+        }));
+    }
+    let body = json!({
+        "month": month,
+        "account": {
+            "spend_uusd": report.total.as_micro(),
+            "spend_usd": report.total.to_usd_string(),
+            "budget_uusd": budgets.account().as_micro(),
+            "budget_usd": budgets.account().to_usd_string(),
+            "hits": projects.iter().filter_map(|p| p["hits"].as_i64()).sum::<i64>(),
+            "saved_uusd": projects.iter().filter_map(|p| p["saved_uusd"].as_i64()).sum::<i64>(),
+            "saved_usd": MicroUsd::from_micro(
+                projects.iter().filter_map(|p| p["saved_uusd"].as_i64()).sum::<i64>(),
+            ).to_usd_string(),
+        },
+        "projects": projects,
+    });
+    json_response(body)
+}
+
+/// `GET /v1/responses` (plan §14.2): stored responses, newest first, with
+/// `project`, `endpoint`, `since` and `before` filters and a `limit` capped
+/// at 200. `before` is the last id seen, for keyset pagination.
+async fn responses_route(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    let params = match parse_query(&uri) {
+        Ok(params) => params,
+        Err(()) => {
+            return invalid_parameter("the query string is malformed");
+        }
+    };
+    let limit = match params.get("limit") {
+        None => DEFAULT_LIST_LIMIT,
+        Some(text) => match text.parse::<usize>() {
+            Ok(n @ 1..=MAX_LIST_LIMIT) => n,
+            _ => {
+                return proxy_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_parameter",
+                    &format!("limit must be a whole number from 1 to {MAX_LIST_LIMIT}"),
+                );
+            }
+        },
+    };
+    let before = match optional_id(&params, "before") {
+        Ok(before) => before,
+        Err(message) => return invalid_parameter(&message),
+    };
+    let since = match params.get("since").map(String::as_str) {
+        None => None,
+        Some(since) => match parse_since(since) {
+            Ok(()) => Some(since),
+            Err(()) => {
+                return invalid_parameter(
+                    "since must be a date (YYYY-MM-DD) or an RFC 3339 timestamp",
+                );
+            }
+        },
+    };
+    let query = ResponseQuery {
+        project: params.get("project").map(String::as_str),
+        endpoint: params.get("endpoint").map(String::as_str),
+        since,
+        limit,
+        before,
+    };
+    let rows = match state.store.list_responses(&query) {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!("warning: /v1/responses cannot list the store: {e}");
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "the store could not be read",
+            );
+        }
+    };
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "ledger_id": row.ledger_id,
+                "provider_id": row.provider_id,
+                "endpoint": row.endpoint,
+                "project": row.project,
+                "called_at": row.called_at,
+                "http_status": row.http_status,
+                "reusable": row.reusable,
+                "body_sha256": row.body_sha256,
+            })
+        })
+        .collect();
+    json_response(json!({"responses": items}))
+}
+
+/// `GET /v1/responses/{id}` (plan §14.2): the stored response's metadata,
+/// original request and body. A body that no longer decompresses or fails
+/// its hash answers 404 rather than corrupted bytes.
+async fn response_detail_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let detail = match state.store.get_response(id) {
+        Ok(Some(detail)) => detail,
+        Ok(None) => {
+            return proxy_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no stored response with that id",
+            );
+        }
+        Err(e) => {
+            eprintln!("warning: /v1/responses/{id} cannot be read: {e}");
+            return proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "the store could not be read",
+            );
+        }
+    };
+    let row = &detail.row;
+    let body: Value = serde_json::from_slice(&detail.body)
+        .unwrap_or_else(|_| json!(String::from_utf8_lossy(&detail.body).into_owned()));
+    let request: Value =
+        serde_json::from_str(&detail.request_json).unwrap_or_else(|_| json!(detail.request_json));
+    json_response(json!({
+        "id": row.id,
+        "ledger_id": row.ledger_id,
+        "provider_id": row.provider_id,
+        "endpoint": row.endpoint,
+        "project": row.project,
+        "called_at": row.called_at,
+        "http_status": row.http_status,
+        "reusable": row.reusable,
+        "body_sha256": row.body_sha256,
+        "request": request,
+        "body": body,
+    }))
+}
+
+/// `GET /v1/status` (plan §14.2): version, credential state, last successful
+/// reconciliation, last verified backup, database size. Nothing here names a
+/// credential value — only its standing (plan §3, §11).
+async fn status_route(State(state): State<AppState>) -> Response {
+    let stamp = |unix: u64| {
+        if unix == 0 {
+            Value::Null
+        } else {
+            match OffsetDateTime::from_unix_timestamp(unix as i64) {
+                Ok(at) => json!(at.format(&Rfc3339).unwrap_or_default()),
+                Err(_) => Value::Null,
+            }
+        }
+    };
+    json_response(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "credential": state.upstream.credential_state().as_str(),
+        "last_reconciliation": stamp(state.reconcile_metrics.last_success_timestamp()),
+        "last_verified_backup": stamp(state.backup_metrics.verified_timestamp()),
+        "db_bytes": state.store.db_bytes(),
+    }))
+}
+
+/// `POST /v1/import` (plan §13.2, §14.2): store one saved response
+/// `{called_at_utc, endpoint, request, response}`, gzipped or plain, at most
+/// 32 MiB. Re-running is safe: the provider task id (or, failing that, the
+/// body bytes) is unique. Imported rows cost nothing new (plan §13.2); their
+/// original cost arrives through reconciliation (§6.2).
+async fn import_route(State(state): State<AppState>, body: Body) -> Response {
+    let bytes: Bytes = match axum::body::to_bytes(body, IMPORT_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return proxy_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "import body is above 32 MiB",
+            );
+        }
+    };
+    import_saved_response(&state, &bytes)
+}
+
+/// The import work, synchronous once the body is read, so tests can call it
+/// directly.
+fn import_saved_response(state: &AppState, bytes: &[u8]) -> Response {
+    // scripts/import.sh posts the saved `*.json.gz` bytes as they are; a
+    // gzip payload is detected by its magic and opened here. Plain JSON from
+    // a hand-rolled curl works the same.
+    let plain: Vec<u8> = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        match GzDecoder::new(bytes).read_to_end(&mut out) {
+            Ok(_) => out,
+            Err(e) => {
+                return proxy_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    &format!("import body is gzip but does not open: {e}"),
+                );
+            }
+        }
+    } else {
+        bytes.to_vec()
+    };
+    let record: Value = match serde_json::from_slice(&plain) {
+        Ok(record) => record,
+        Err(e) => {
+            return proxy_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                &format!("import body is not valid JSON: {e}"),
+            );
+        }
+    };
+    let Some(map) = record.as_object() else {
+        return proxy_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "import body must be a JSON object with called_at_utc, endpoint, request and response",
+        );
+    };
+    const KNOWN: [&str; 5] = [
+        "called_at_utc",
+        "endpoint",
+        "request",
+        "response",
+        "project",
+    ];
+    let unknown: Vec<&String> = map
+        .keys()
+        .filter(|k| !KNOWN.contains(&k.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        return proxy_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            &format!(
+                "unknown import fields: {}",
+                unknown
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    let Some(endpoint) = map.get("endpoint").and_then(Value::as_str) else {
+        return proxy_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "import field endpoint must be a string",
+        );
+    };
+    // The proxy refuses every endpoint that is not in its configuration
+    // (plan §3); imports are bound by the same list, and only paid
+    // endpoints are ever stored (plan §13.1).
+    let configured = state
+        .endpoints
+        .iter()
+        .any(|e| e.path == endpoint && e.max_cost.is_paid());
+    if !configured {
+        return proxy_error(
+            StatusCode::FORBIDDEN,
+            "endpoint_not_allowed",
+            &format!("endpoint {endpoint} is not a configured paid endpoint"),
+        );
+    }
+    let Some(called_at) = map.get("called_at_utc").and_then(Value::as_str) else {
+        return proxy_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "import field called_at_utc must be an RFC 3339 timestamp",
+        );
+    };
+    let called_at = match OffsetDateTime::parse(called_at, &Rfc3339) {
+        Ok(at) => match at.format(&Rfc3339) {
+            Ok(text) => text,
+            Err(_) => {
+                return proxy_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    "import field called_at_utc cannot be written as RFC 3339",
+                );
+            }
+        },
+        Err(_) => {
+            return proxy_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "import field called_at_utc is not an RFC 3339 timestamp",
+            );
+        }
+    };
+    // The saved `request` is one task object, or the single-element array
+    // the API was sent. Callbacks are not refused here: the request is
+    // historical and will never be sent anywhere.
+    let request_value = map.get("request").cloned().unwrap_or(Value::Null);
+    let task = match single_task_of(&request_value) {
+        Ok(task) => task,
+        Err(err) => return body_error_response(&err),
+    };
+    let Some(response_value) = map.get("response") else {
+        return proxy_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "import field response is required",
+        );
+    };
+    if !response_value.is_object() {
+        return proxy_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "import field response must be a JSON object",
+        );
+    }
+    let project = match map.get("project") {
+        None => "external".to_string(),
+        Some(Value::String(name)) => {
+            if let Err(message) = request::validate_project(name) {
+                return proxy_error(StatusCode::BAD_REQUEST, "invalid_project", &message);
+            }
+            name.clone()
+        }
+        Some(_) => {
+            return proxy_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "import field project must be a string",
+            );
+        }
+    };
+
+    let key = request::request_key(HostKind::Live, endpoint, &task);
+    let response_bytes: Bytes = match serde_json::to_vec(response_value) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(_) => unreachable!("a parsed Value always serializes"),
+    };
+    let inspection = request::inspect_response(&response_bytes);
+    let request_json = serde_json::to_string(&request_value).unwrap_or_else(|_| "null".to_string());
+    let row = NewResponse {
+        ledger_id: None, // imported rows carry no ledger row (plan §7.1)
+        provider_id: inspection.provider_id.as_deref(),
+        request_key: &key,
+        endpoint,
+        project: &project,
+        request_json: &request_json,
+        called_at: &called_at,
+        http_status: 200,
+        reusable: inspection.reusable,
+        body: &response_bytes,
+    };
+    match state.store.import_response(&row) {
+        Ok(ImportOutcome::Imported(id)) => json_response(json!({
+            "status": "imported",
+            "id": id,
+        })),
+        Ok(ImportOutcome::AlreadyStored) => json_response(json!({
+            "status": "already_imported",
+        })),
+        Err(e) => {
+            eprintln!("warning: import could not store the response: {e}");
+            proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "the imported response could not be stored",
+            )
+        }
+    }
+}
+
+/// The task a saved `request` holds: the object itself, or the
+/// single-element array the API takes (EC-01: exactly one task).
+fn single_task_of(request_value: &Value) -> Result<Value, BodyError> {
+    let task = match request_value {
+        Value::Array(items) => {
+            if items.len() != 1 {
+                return Err(BodyError {
+                    status: "400",
+                    code: "one_task_required",
+                    message: format!("request must hold exactly one task, found {}", items.len()),
+                });
+            }
+            &items[0]
+        }
+        other => other,
+    };
+    if !task.is_object() {
+        return Err(BodyError {
+            status: "400",
+            code: "invalid_body",
+            message: "request task must be a JSON object".to_string(),
+        });
+    }
+    Ok(task.clone())
+}
+
+/// `limit` default for `/v1/responses` (plan §14.2: at most 200).
+const DEFAULT_LIST_LIMIT: usize = 50;
+const MAX_LIST_LIMIT: usize = 200;
+
+/// The import body budget (plan §14.2: "32 MiB at most").
+pub const IMPORT_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
+fn invalid_parameter(message: &str) -> Response {
+    proxy_error(StatusCode::BAD_REQUEST, "invalid_parameter", message)
+}
+
+/// `before` must be a whole id when present.
+fn optional_id(params: &HashMap<String, String>, name: &str) -> Result<Option<i64>, String> {
+    match params.get(name) {
+        None => Ok(None),
+        Some(text) => text
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("{name} must be a whole number")),
+    }
+}
+
+/// A `since` filter may be a date or a full RFC 3339 timestamp; both are
+/// compared to the second, so fractional precision never matters.
+fn parse_since(since: &str) -> Result<(), ()> {
+    if is_month_prefix(since)
+        || OffsetDateTime::parse(&format!("{since}T00:00:00Z"), &Rfc3339).is_ok()
+        || OffsetDateTime::parse(since, &Rfc3339).is_ok()
+    {
+        return Ok(());
+    }
+    Err(())
+}
+
+/// `YYYY-MM`, e.g. `2026-12`, with real month numbers.
+fn is_month_prefix(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 7
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && match (b[5], b[6]) {
+            (b'0', d) => (b'1'..=b'9').contains(&d),
+            (b'1', d) => (b'0'..=b'2').contains(&d),
+            _ => false,
+        }
+}
+
+/// The query string of a URI as decoded key–value pairs: `%XX` decoded,
+/// `+` meaning space. A missing value parses as an empty string; a broken
+/// escape rejects the whole string so the caller answers 400 rather than
+/// guessing. Hand-rolled because the proxy's query parameters are a
+/// handful of dates, numbers and names, and this keeps the dependency
+/// surface to what §6.4 names.
+fn parse_query(uri: &axum::http::Uri) -> Result<HashMap<String, String>, ()> {
+    let mut map = HashMap::new();
+    let Some(query) = uri.query() else {
+        return Ok(map);
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        map.insert(percent_decode(key)?, percent_decode(value)?);
+    }
+    Ok(map)
+}
+
+fn percent_decode(text: &str) -> Result<String, ()> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = bytes.get(i + 1..i + 3).ok_or(())?;
+                let hi = (hex[0] as char).to_digit(16).ok_or(())?;
+                let lo = (hex[1] as char).to_digit(16).ok_or(())?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn json_response(body: Value) -> Response {
+    json_body(
+        StatusCode::OK,
+        Bytes::from(serde_json::to_vec(&body).expect("a parsed Value always serializes")),
+        Vec::new(),
+    )
 }
 
 /// Every path that is not in the configuration is refused (plan §3).
@@ -345,7 +1132,7 @@ async fn paid_request_locked(
     if !bypass {
         let window = max_age.unwrap_or_else(|| state.store.default_reuse_window());
         if let Some(hit) = state.store.find_reusable_in_window(key, window) {
-            return hit_response(&state.ledger, project, hit);
+            return hit_response(state, project, hit);
         }
     }
 
@@ -492,6 +1279,12 @@ async fn paid_request_locked(
         SettleOutcome::Settled(amount) => amount,
         SettleOutcome::Unknown => max_cost, // counted in full until reconciled
     };
+    // EC-03: the actual cost passed the reservation. The response is still
+    // returned and stored and the ledger settles at the actual cost; the
+    // event is counted for /metrics (plan §8.1).
+    if cost.is_some_and(|actual| actual > max_cost) {
+        state.metrics.count_over_reservation();
+    }
     let remaining = state
         .ledger
         .budget_remaining(project)
@@ -550,11 +1343,23 @@ fn top_level_cost(body: &[u8]) -> Option<MicroUsd> {
         .and_then(|n| MicroUsd::from_json_number(n).ok())
 }
 
-/// A hit: the original body with `X-DFS-Charge-USD: 0.000000` (§14.1).
-fn hit_response(ledger: &Ledger, project: &str, hit: crate::store::StoredResponse) -> Response {
-    let remaining = ledger
+/// A hit: the original body with `X-DFS-Charge-USD: 0.000000` (§14.1). The
+/// served hit is recorded for `/v1/spend`'s "hits, money saved" (plan
+/// §14.2): the saved amount is the original `cost` in the body — what the
+/// reuse window did not spend. A failed record must not fail the hit, so it
+/// is logged and carried.
+fn hit_response(state: &AppState, project: &str, hit: crate::store::StoredResponse) -> Response {
+    let saved = top_level_cost(&hit.body).unwrap_or(MicroUsd::ZERO);
+    if let Err(e) = state
+        .store
+        .record_hit(project, saved.as_micro(), &now_rfc3339())
+    {
+        eprintln!("warning: served a hit but could not record it: {e}");
+    }
+    let remaining = state
+        .ledger
         .budget_remaining(project)
-        .unwrap_or_else(|_| ledger.budgets().account());
+        .unwrap_or_else(|_| state.ledger.budgets().account());
     json_body(
         StatusCode::OK,
         hit.body.into(),

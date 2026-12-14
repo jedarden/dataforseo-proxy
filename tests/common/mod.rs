@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use dataforseo_proxy::{
     backup::BackupMetrics,
     config::{Settings, UpstreamSettings},
-    http::{AppState, router},
+    http::{AppState, ProxyMetrics, router},
     store::Store,
     upstream::{Credential, Upstream},
 };
@@ -196,6 +196,9 @@ pub async fn spawn_app_with(
         inflight: Arc::new(dataforseo_proxy::http::KeyLocks::default()),
         upstream_gate: gate,
         backup_metrics: Arc::new(BackupMetrics::default()),
+        reconcile_metrics: Arc::new(dataforseo_proxy::reconcile::ReconcileMetrics::default()),
+        metrics: Arc::new(ProxyMetrics::default()),
+        import_enabled: settings.import.enabled,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

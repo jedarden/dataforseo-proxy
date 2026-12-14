@@ -385,6 +385,11 @@ async fn missing_credential_stops_upstream_but_keeps_hits() {
         inflight: std::sync::Arc::new(dataforseo_proxy::http::KeyLocks::default()),
         upstream_gate: dataforseo_proxy::http::UpstreamGate::default(),
         backup_metrics: std::sync::Arc::new(dataforseo_proxy::backup::BackupMetrics::default()),
+        reconcile_metrics: std::sync::Arc::new(
+            dataforseo_proxy::reconcile::ReconcileMetrics::default(),
+        ),
+        metrics: std::sync::Arc::new(dataforseo_proxy::http::ProxyMetrics::default()),
+        import_enabled: no_credential.import.enabled,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -431,6 +436,11 @@ async fn unreachable_sandbox_maps_to_502() {
         inflight: std::sync::Arc::new(dataforseo_proxy::http::KeyLocks::default()),
         upstream_gate: dataforseo_proxy::http::UpstreamGate::default(),
         backup_metrics: std::sync::Arc::new(dataforseo_proxy::backup::BackupMetrics::default()),
+        reconcile_metrics: std::sync::Arc::new(
+            dataforseo_proxy::reconcile::ReconcileMetrics::default(),
+        ),
+        metrics: std::sync::Arc::new(dataforseo_proxy::http::ProxyMetrics::default()),
+        import_enabled: settings.import.enabled,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

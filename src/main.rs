@@ -191,6 +191,7 @@ fn run(args: &[String]) -> Result<(), RunError> {
                 ),
                 None => println!("backup: not configured"),
             }
+            println!("import.enabled = {}", settings.import.enabled);
             Ok(())
         }
         _ => serve(&flags, settings),
@@ -311,12 +312,18 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             store.mark_storage_failed();
         }
 
+        // `/v1/status` and `/metrics` read the reconciliation stamp and the
+        // EC-03 counter from here (plan §13.3, §8.1).
+        let reconcile_metrics = Arc::new(reconcile::ReconcileMetrics::default());
+        let proxy_metrics = Arc::new(http::ProxyMetrics::default());
+
         // Reconciliation at startup and every 6 hours, and the credential
         // watch (plan §6.2, EC-09). It runs beside the server.
         tokio::spawn(reconcile::maintain(
             reconcile::Reconciler::new(upstream.clone(), ledger.clone()),
             credential_files,
             reconcile::Schedule::default(),
+            Arc::clone(&reconcile_metrics),
         ));
 
         // The backup cycle: 5 minutes after start, then every 6 hours
@@ -340,6 +347,9 @@ fn serve(flags: &Flags, settings: Settings) -> Result<(), RunError> {
             inflight: Arc::new(http::KeyLocks::default()),
             upstream_gate: http::UpstreamGate::default(),
             backup_metrics,
+            reconcile_metrics: Arc::clone(&reconcile_metrics),
+            metrics: proxy_metrics,
+            import_enabled: settings.import.enabled,
         };
         let listener = tokio::net::TcpListener::bind(&settings.server.bind)
             .await

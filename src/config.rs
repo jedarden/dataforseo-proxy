@@ -73,6 +73,8 @@ pub struct Settings {
     pub upstream: UpstreamSettings,
     #[serde(default)]
     pub backup: BackupSettings,
+    #[serde(default = "default_import")]
+    pub import: ImportSettings,
     #[serde(default = "default_endpoints")]
     pub endpoint: Vec<EndpointSettings>,
 }
@@ -219,6 +221,23 @@ pub struct BackupSettings {
 pub const DEFAULT_BACKUP_REGION: &str = "us-east-1";
 pub const DEFAULT_BACKUP_PREFIX: &str = "dataforseo-proxy/";
 
+/// `POST /v1/import` (plan §13.2, §14.2). The route exists only while
+/// `import.enabled` is true — the §11 mitigation against poisoned stored
+/// answers — and is off by default, so the default configuration has no
+/// import route at all. Operators turn it on for the Phase 2 migration and
+/// off afterwards.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSettings {
+    /// Register `POST /v1/import`. Default false.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+fn default_import() -> ImportSettings {
+    ImportSettings::default()
+}
+
 /// A validated backup target: what [`crate::backup::S3ObjectStore`] needs.
 #[derive(Debug, Clone)]
 pub struct BackupTarget {
@@ -289,6 +308,7 @@ impl Default for Settings {
             reuse: default_reuse(),
             upstream: default_upstream(),
             backup: BackupSettings::default(),
+            import: default_import(),
             endpoint: default_endpoints(),
         }
     }
@@ -338,6 +358,17 @@ impl Settings {
         backup_key("DFS_BACKUP_BUCKET", &mut self.backup.bucket)?;
         backup_key("DFS_BACKUP_REGION", &mut self.backup.region)?;
         backup_key("DFS_BACKUP_PREFIX", &mut self.backup.prefix)?;
+        if let Some(value) = env.get("DFS_IMPORT_ENABLED") {
+            self.import.enabled = match value.as_str() {
+                "true" | "1" => true,
+                "false" | "0" | "" => false,
+                other => {
+                    return Err(ConfigError(format!(
+                        "DFS_IMPORT_ENABLED={other:?} must be true or false"
+                    )));
+                }
+            };
+        }
         Ok(())
     }
 
@@ -585,6 +616,39 @@ mod tests {
         let err = Settings::from_toml("[server]\nbind = \"1.2.3.4:1\"\nbogus = 1\n")
             .expect_err("unknown key must fail");
         assert!(format!("{err}").contains("bogus"), "message: {err}");
+    }
+
+    #[test]
+    fn import_is_off_by_default_and_can_be_turned_on() {
+        let s = Settings::default();
+        assert!(!s.import.enabled, "plan §11: import is off by default");
+        let s = Settings::from_toml("[import]\nenabled = true\n").expect("parses");
+        assert!(s.import.enabled);
+        let err = Settings::from_toml("[import]\nenabled = true\nwhoops = 1\n")
+            .expect_err("unknown key must fail");
+        assert!(format!("{err}").contains("whoops"), "message: {err}");
+    }
+
+    #[test]
+    fn import_env_override_is_a_boolean() {
+        let mut s = Settings::default();
+        let mut env = FakeEnv::default();
+        env.0
+            .insert("DFS_IMPORT_ENABLED".to_string(), "true".to_string());
+        s.apply_env_overrides(&env).expect("env is valid");
+        assert!(s.import.enabled);
+
+        let mut s = Settings::default();
+        let mut env = FakeEnv::default();
+        env.0
+            .insert("DFS_IMPORT_ENABLED".to_string(), "sometimes".to_string());
+        let err = s
+            .apply_env_overrides(&env)
+            .expect_err("non-boolean must fail");
+        assert!(
+            format!("{err}").contains("DFS_IMPORT_ENABLED"),
+            "message: {err}"
+        );
     }
 
     #[test]

@@ -100,6 +100,9 @@ async fn a_restored_database_answers_scenario_1_from_storage_and_keeps_spend() {
         inflight: Arc::new(KeyLocks::default()),
         upstream_gate: UpstreamGate::default(),
         backup_metrics: metrics.clone(),
+        reconcile_metrics: Arc::new(dataforseo_proxy::reconcile::ReconcileMetrics::default()),
+        metrics: Arc::new(dataforseo_proxy::http::ProxyMetrics::default()),
+        import_enabled: settings.import.enabled,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -199,6 +202,9 @@ async fn a_restored_database_answers_scenario_1_from_storage_and_keeps_spend() {
         inflight: Arc::new(KeyLocks::default()),
         upstream_gate: UpstreamGate::default(),
         backup_metrics: metrics.clone(),
+        reconcile_metrics: Arc::new(dataforseo_proxy::reconcile::ReconcileMetrics::default()),
+        metrics: Arc::new(dataforseo_proxy::http::ProxyMetrics::default()),
+        import_enabled: settings.import.enabled,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

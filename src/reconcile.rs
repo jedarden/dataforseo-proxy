@@ -15,6 +15,7 @@ use std::{
     collections::HashSet,
     fmt,
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -469,13 +470,35 @@ impl Default for Schedule {
     }
 }
 
+/// The reconciliation metric (plan §13.3): the Unix time of the last
+/// successful run; `0` means never. The §13.3 alert fires when it stays
+/// stale for 13 hours.
+#[derive(Default, Debug)]
+pub struct ReconcileMetrics {
+    last_success_unix: AtomicU64,
+}
+
+impl ReconcileMetrics {
+    pub fn last_success_timestamp(&self) -> u64 {
+        self.last_success_unix.load(Ordering::Relaxed)
+    }
+
+    /// Stamp with the current time — called only after a run that committed.
+    pub fn set_success_now(&self) {
+        let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
+        self.last_success_unix.store(now, Ordering::Relaxed);
+    }
+}
+
 /// Watch the credential and reconcile, forever. Reconciliation runs at once
 /// and then on schedule, and again when the credential files change. It waits
-/// while the credential is missing or rejected.
+/// while the credential is missing or rejected. A succeeded run stamps
+/// `metrics` (plan §13.3: `/v1/status` and the 13 h staleness alert).
 pub async fn maintain(
     reconciler: Reconciler,
     credential_files: Option<(PathBuf, PathBuf)>,
     schedule: Schedule,
+    metrics: std::sync::Arc<ReconcileMetrics>,
 ) {
     let upstream = reconciler.upstream.clone();
     let mut checked: Option<Instant> = None;
@@ -497,6 +520,9 @@ pub async fn maintain(
 
         if let Some(task) = running.take_if(|task| task.is_finished()) {
             let succeeded = task.await.unwrap_or(false);
+            if succeeded {
+                metrics.set_success_now();
+            }
             let wait = if succeeded {
                 schedule.reconcile_every
             } else {
