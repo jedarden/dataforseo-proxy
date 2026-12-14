@@ -11,7 +11,7 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 
 ## Status
 
-**The walking skeleton plus configuration, request validation, the ledger, and reuse are in.**
+**The walking skeleton plus configuration, request validation, the ledger, reuse and reconciliation are in.**
 
 - The configured endpoint list (§13.1 of [the plan](docs/plan/plan.md)) is registered as exact-match routes: `POST /sandbox/v3/<endpoint>` forwards to the sandbox at no cost, stores the exact response body in SQLite, and replays it when the same request comes again (`X-DFS-Cache: miss` then `hit`). `GET /v3/appendix/user_data` (and its `/sandbox` twin) is forwarded with `login` removed and never stored.
 - Live paid routes (`POST /v3/<endpoint>`) are served through the ledger, and only through it: the proxy looks for a reusable stored answer first, then reserves against the account and project budgets in one `BEGIN IMMEDIATE` transaction, replaces the caller's task `tag` with `dfs-proxy:<project>:<call_id>`, calls upstream, and stores the response and settles the reservation in one transaction. A call that would pass either budget is refused with 402 `budget_exceeded` and never reaches upstream. An identical request arriving together shares the first caller's paid call (per-key single-flight).
@@ -22,7 +22,9 @@ Existing DataForSEO clients change only the base URL, and use a project name as 
 - Configuration is TOML (`deploy/example/config.toml`) with `DFS_*` overrides; unknown keys and invalid values stop startup with the key name. `check-config` prints the effective configuration.
 - Money is integer micro-dollars parsed from the JSON number's text and rounded up (plan §6.4).
 
-Reconciliation, backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
+- The ledger is reconciled with DataForSEO's own call history at startup and every 6 hours, so crashed calls get their real cost and spending that bypassed the proxy counts against the account budget. A missing or rejected credential refuses paid calls, and rotated credential files are picked up without a restart ([notes](docs/notes/reconciliation.md)).
+
+Backup and deployment come with later phases (§9 of [the plan](docs/plan/plan.md)).
 
 ### Try it
 
