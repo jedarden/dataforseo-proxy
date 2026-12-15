@@ -26,7 +26,7 @@ fn version_flag_prints_the_crate_version() {
         format!("dataforseo-proxy {}\n", env!("CARGO_PKG_VERSION")),
         "--version prints the crate version"
     );
-    assert_eq!(stdout.trim_end(), "dataforseo-proxy 0.1.0");
+    assert_eq!(stdout.trim_end(), "dataforseo-proxy 0.1.1");
 }
 
 #[test]

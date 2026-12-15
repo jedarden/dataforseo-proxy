@@ -955,7 +955,9 @@ pub enum StartupOutcome {
 /// (or a failed restore) is an error — the caller exits 1 and the
 /// supervisor retries, because starting empty would forget this month's
 /// spend. A corrupt database is renamed `corrupt-<time>.db` and then treated
-/// like a missing one.
+/// like a missing one. A healthy database is the authority (§7.2): it is
+/// never overwritten from the bucket, so a restart between snapshots is an
+/// ordinary start.
 pub async fn ensure_database(
     db_path: &Path,
     store: Option<&Arc<dyn ObjectStore>>,
@@ -967,6 +969,9 @@ pub async fn ensure_database(
             "startup: the database failed its quick check; renamed it to \
              corrupt-{stamp}.db and continuing with the backup rules"
         );
+    }
+    if db_path.exists() {
+        return Ok(StartupOutcome::Present);
     }
     let Some(store) = store else {
         return Ok(StartupOutcome::StartedEmpty);

@@ -238,6 +238,65 @@ impl ObjectStore for TruncatingStore {
     }
 }
 
+/// A restart with a healthy database and a snapshot in the bucket is an
+/// ordinary start: the live database is the authority (§7.2), so startup
+/// must neither restore over it nor refuse to run. Found live on
+/// 2026-12-15, where the deployed service crash-looped on its first
+/// restart once a verified snapshot existed (dfsp-2cef3d56).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_with_database_and_snapshot_starts_normally() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db_path = dir.path().join("proxy.db");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir(&scratch).expect("scratch");
+
+    // First life: one row, one verified snapshot.
+    let store = seeded_store(&db_path);
+    let bucket: Arc<dyn ObjectStore> = MemoryObjectStore::new();
+    let metrics = Arc::new(BackupMetrics::default());
+    BackupService::new(store.db(), bucket.clone(), scratch, metrics.clone())
+        .run_cycle()
+        .await
+        .expect("cycle");
+    assert!(
+        metrics.verified_timestamp() > 0,
+        "the snapshot was verified"
+    );
+
+    // The live database moves on after the snapshot, so its content is
+    // distinguishable from the snapshot's.
+    store
+        .insert(&NewResponse {
+            ledger_id: None,
+            provider_id: Some("sandbox-task-2"),
+            request_key: "key-after-snapshot",
+            endpoint: "/v3/serp/google/organic/live/advanced",
+            project: "example-project",
+            request_json: r#"{"tasks":[{"keyword":"second keyword"}]}"#,
+            called_at: &now_rfc3339(),
+            http_status: 200,
+            reusable: true,
+            body: br#"{"status_code":20000,"tasks":[]}"#,
+        })
+        .expect("insert after the snapshot");
+    drop(store);
+
+    let outcome = dataforseo_proxy::backup::ensure_database(&db_path, Some(&bucket))
+        .await
+        .expect("startup with a present database");
+    assert!(
+        matches!(outcome, dataforseo_proxy::backup::StartupOutcome::Present),
+        "a present database is an ordinary start, not a restore: {outcome:?}"
+    );
+
+    // The database that survived is the live one, newer content included.
+    let reopened = Store::open(&db_path, 30).expect("reopen");
+    let hit = reopened
+        .find_reusable("key-after-snapshot")
+        .expect("the row written after the snapshot is still there");
+    assert_eq!(hit.body, br#"{"status_code":20000,"tasks":[]}"#);
+}
+
 fn seeded_store(db_path: &Path) -> Store {
     let store = Store::open(db_path, 30).expect("open");
     store

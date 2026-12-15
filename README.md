@@ -64,6 +64,10 @@ curl -u 'example-project:' -H 'Content-Type: application/json' \
 
 The project name is the Basic username; any password is ignored. Every other path is refused (403 `endpoint_not_allowed`).
 
+Against the deployed service, `scripts/smoke-live.sh <base-url>` proves the
+same reuse end to end and is safe to re-run; the recorded acceptance run is
+[docs/notes/live-verification.md](docs/notes/live-verification.md).
+
 ## Documentation
 
 | Where | What |

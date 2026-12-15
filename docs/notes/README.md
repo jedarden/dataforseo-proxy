@@ -14,5 +14,5 @@ Decisions, reviews and operating notes for this application.
 | [backup-and-restore.md](backup-and-restore.md) | The snapshot cycle, download-and-open verification, retention, startup restore (EC-13), and the manual restore command |
 | [container-image.md](container-image.md) | The image build, the uid 1000 / read-only-root contract, the version check, and the recorded acceptance and benchmark results |
 | [usage.md](usage.md) | Caller and operator guide: pointing a client at the proxy, the `/v1` routes, metrics, and the import route with `scripts/import.sh` |
-
-Added as the work lands: `live-verification.md`, `rotate-credentials.md`.
+| [live-verification.md](live-verification.md) | The Phase 1 acceptance run against the deployed service: the recorded scenarios, the reconciliation result, and the defects found on the way |
+| [rotate-credentials.md](rotate-credentials.md) | The operator's password-rotation runbook: change at DataForSEO, write to the store, watch `/v1/status`, undo |

@@ -7,10 +7,23 @@ semver, and a change that breaks the §14 API is a major version (plan
 `VERSION` changes; `dataforseo-proxy --version` and `GET /v1/status`
 report the same value.
 
+## [0.1.1] - 2026-12-15
+
+### Fixed
+
+- **Restart with a backup in the bucket** (EC-13, found by the Phase 1
+  live verification): startup restored the newest snapshot whenever one
+  existed, even over a healthy database, so the first restart after a
+  verified backup exited with `refusing to overwrite the existing file`
+  and never came up. A healthy database is now an ordinary start; restore
+  happens only for a missing or corrupt database. Regression test:
+  `a_restart_with_database_and_snapshot_starts_normally`.
+
 ## [0.1.0] - 2026-12-14
 
 First release: the Phase 0 walking skeleton and the Phase 1 service
-(plan §9), complete except for live verification.
+(plan §9), with live verification recorded in
+`docs/notes/live-verification.md`.
 
 ### Added
 
@@ -51,5 +64,11 @@ First release: the Phase 0 walking skeleton and the Phase 1 service
   read-only root filesystem with a writable `/data`; the reported version
   is checked against the `VERSION` file at build time.
   `deploy/example/` holds the generic manifests.
+- **Live verification** (§9 Phase 1): `scripts/smoke-live.sh` proves the
+  deployed service end to end (sandbox and live reuse, §14.1 headers,
+  the ledger moving by exactly the charge) and is safe to re-run — one
+  paid request at most, only when the answer is not yet stored. The
+  recorded run and the operator's rotation runbook live in
+  `docs/notes/live-verification.md` and `docs/notes/rotate-credentials.md`.
 
 [0.1.0]: https://git.ardenone.com/jedarden/dataforseo-proxy
