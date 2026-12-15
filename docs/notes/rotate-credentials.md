@@ -18,10 +18,10 @@ only when that bead says the infrastructure is ready.
   OpenBao OIDC session through Authentik (role `platform-admins`).
 - Decide the new password now, e.g. from a password generator, and keep it
   in your clipboard only. You will paste it twice: once into the DataForSEO
-  dashboard, once into the OpenBao prompt in step 3. **Never put the value
+  dashboard, once at the silent `read -rs` prompt in step 3. **Never put the value
   in a command line, a file on disk, a chat message or a note** — commands
-  land in shell history and transcripts; the interactive prompt in step 3
-  is the only place the value should be typed.
+  land in shell history and transcripts; that silent prompt (or the web UI
+  form) is the only place the value should be typed.
 
 ## What is where
 
@@ -43,47 +43,53 @@ stops working at DataForSEO the moment you save** — not when the proxy
 learns the new one. Expect the window in step 4's table: paid calls fail
 for a few minutes, stored answers do not.
 
-### 2. Log in to OpenBao and read the current version
+### 2. Log in to OpenBao from the coding host
 
-The mount requires compare-and-swap, so a write must name the version it
-replaces. Log in with your own token file: a plain `bao login` writes
-`~/.vault-token`, which the `bao` CLI then applies to every instance and
-which outlives the session. On a shared host that file must not exist.
-
-```console
-$ export BAO_ADDR=<the openbao-v2 address you normally use>
-$ export TOKEN_FILE=$(mktemp -p "${XDG_RUNTIME_DIR:-$HOME}" bao-oidc.XXXXXX)   # mode 600
-$ bao login -no-store -token-only -method=oidc role=platform-admins > "$TOKEN_FILE"
-$ export BAO_TOKEN=$(cat "$TOKEN_FILE")
-$ bao kv metadata get -format=json \
-    secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
-```
-
-Note the number it prints; call it `N`. Step 3 writes with `-cas=N`.
-When the rotation is done: `bao token revoke -self`, then remove
-`$TOKEN_FILE` and unset `BAO_TOKEN`.
-
-### 3. Write the new value through the prompt
-
-`api_password=-` (and `-` for any field) reads the value from the terminal
-prompt, not from the command line. Type or paste the new password when it
-asks; the login stays as it is unless DataForSEO shows a different one:
+Run this in your own terminal on the coding host, never through an agent
+session (an agent's `!` shell lands in its transcript). The CLI reaches
+openbao-v2 through the loopback relay the agents also use, and the OIDC
+login returns to `localhost:8250` on the host running `bao`, so forward that
+port from the machine whose browser you use:
 
 ```console
-$ bao kv put -cas=N \
-    secret/ardenone-cluster/dataforseo-proxy/api-credentials \
-    api_login=<login as it is today> api_password=-
-Enter a value for api_password: <paste, Enter>
+workstation$ ssh -L 8250:localhost:8250 codinghome
+$ export BAO_ADDR=http://127.0.0.1:18200
+$ export BAO_TOKEN=$(bao login -no-store -token-only -method=oidc role=platform-admins)
 ```
 
-Verify by property, not by value — the version moved by one:
+`bao login` prints an Authentik URL; open it in that browser. `-no-store`
+keeps the token out of `~/.vault-token`, which must not exist on the shared
+host (the CLI applies it to every instance and it outlives the session).
+
+The mount requires compare-and-swap. Read the current version, `N`:
 
 ```console
 $ bao kv metadata get -format=json \
     secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
 ```
 
-It now prints `N+1`.
+### 3. Write the new password
+
+`read -rs` takes the value without echoing it, and `api_password=-` makes
+`bao` read it from the pipe, so it never appears in a command line or
+history. `kv patch` changes that one field and keeps `api_login`:
+
+```console
+$ read -rs P && printf %s "$P" | bao kv patch -cas=N \
+    secret/ardenone-cluster/dataforseo-proxy/api-credentials api_password=- ; unset P
+```
+
+Verify by property, not by value — the version is now `N+1`:
+
+```console
+$ bao kv metadata get -format=json \
+    secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
+$ bao token revoke -self; unset BAO_TOKEN
+```
+
+Without a terminal: the web UI at `https://openbao.ardenone.com/ui/` (OIDC,
+role `platform-admins`) → `secret/` → `ardenone-cluster/dataforseo-proxy/api-credentials`
+→ **Create new version**, replace only `api_password`, save.
 
 ### 4. Watch it propagate (about 10 minutes, hands off)
 
@@ -111,7 +117,7 @@ that is the point of the rotation; move those callers to the proxy (Phase
 ## Undo
 
 - **Typo or wrong value:** `/v1/status` keeps saying `credential:
-  "rejected"` after 10 minutes. Repeat step 3 with the corrected value (new
+  "rejected"` after 10 minutes. Repeat steps 2 and 3 with the corrected value (new
   `-cas=` from the metadata command). The proxy picks it up the same way,
   no restart.
 - **Go back to the old password:** the old password is already dead at
