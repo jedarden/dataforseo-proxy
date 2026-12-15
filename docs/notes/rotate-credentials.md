@@ -46,17 +46,22 @@ for a few minutes, stored answers do not.
 ### 2. Log in to OpenBao and read the current version
 
 The mount requires compare-and-swap, so a write must name the version it
-replaces. Log in and read the version:
+replaces. Log in with your own token file: a plain `bao login` writes
+`~/.vault-token`, which the `bao` CLI then applies to every instance and
+which outlives the session. On a shared host that file must not exist.
 
 ```console
-$ bao login -method=oidc role=platform-admins     # opens the Authentik browser flow
+$ export BAO_ADDR=<the openbao-v2 address you normally use>
+$ export TOKEN_FILE=$(mktemp -p "${XDG_RUNTIME_DIR:-$HOME}" bao-oidc.XXXXXX)   # mode 600
+$ bao login -no-store -token-only -method=oidc role=platform-admins > "$TOKEN_FILE"
+$ export BAO_TOKEN=$(cat "$TOKEN_FILE")
 $ bao kv metadata get -format=json \
     secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
-3
 ```
 
-The login writes a token to `~/.vault-token` for the duration of the
-session; log out (`bao token revoke`) when the rotation is done.
+Note the number it prints; call it `N`. Step 3 writes with `-cas=N`.
+When the rotation is done: `bao token revoke -self`, then remove
+`$TOKEN_FILE` and unset `BAO_TOKEN`.
 
 ### 3. Write the new value through the prompt
 
@@ -65,7 +70,7 @@ prompt, not from the command line. Type or paste the new password when it
 asks; the login stays as it is unless DataForSEO shows a different one:
 
 ```console
-$ bao kv put -cas=3 \
+$ bao kv put -cas=N \
     secret/ardenone-cluster/dataforseo-proxy/api-credentials \
     api_login=<login as it is today> api_password=-
 Enter a value for api_password: <paste, Enter>
@@ -76,8 +81,9 @@ Verify by property, not by value — the version moved by one:
 ```console
 $ bao kv metadata get -format=json \
     secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
-4
 ```
+
+It now prints `N+1`.
 
 ### 4. Watch it propagate (about 10 minutes, hands off)
 
