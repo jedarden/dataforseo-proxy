@@ -58,7 +58,7 @@ dfs-dev-run bash scripts/smoke-sandbox.sh   # builds, starts, expects miss then 
 dfs-dev-run target/debug/dataforseo-proxy serve --db ./local.db
 # in another shell, with the same credential files set:
 curl -u 'example-project:' -H 'Content-Type: application/json' \
-  --data '{"tasks":[{"keyword":"example keyword","location_code":2840,"language_code":"en","depth":10}]}' \
+  --data '[{"keyword":"example keyword","location_code":2840,"language_code":"en","depth":10}]' \
   http://127.0.0.1:8080/sandbox/v3/serp/google/organic/live/advanced
 ```
 
