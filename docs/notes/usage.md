@@ -99,12 +99,18 @@ stored answers keep working, only paid calls are refused.
 | `dfs_db_bytes` | database plus WAL bytes (growth signal, §7.2) |
 | `dfs_cost_over_reservation_total` | responses whose cost passed their reservation (EC-03) |
 | `dfs_account_month_spend_uusd` / `dfs_account_monthly_budget_uusd` | the 80 %-of-account-budget alert |
-| `dfs_project_month_spend_uusd{project=…}` / `dfs_project_monthly_budget_uusd{project=…}` | per-project spend and budget; any spend with `project="external"` is the post-cutover alert |
+| `dfs_project_month_spend_uusd{project=…}` / `dfs_project_monthly_budget_uusd{project=…}` | per-project spend and budget; new spend with `project="external"` is the post-cutover alert |
 
 The plan's §13.3 alerts (credential rejected 15 min; spend above 80 % of the
-account budget; any `external` spend after cutover; no reconciliation in
+account budget; new `external` spend after cutover; no reconciliation in
 13 h; no verified backup in 13 h; volume above 80 %) are all computable from
 these series.
+
+The `external` alert compares the gauge with its value one hour earlier. A
+level test (`> 0`) would fire on pre-cutover spend until the month ends, and
+`increase()` misses the first spend of a month, because no `external` series
+exists until there is a row for it. So a missing earlier sample counts as 0
+when `dfs_account_month_spend_uusd` shows the proxy was scraped then.
 
 ## Importing saved responses (plan §13.2)
 
