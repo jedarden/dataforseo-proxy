@@ -81,8 +81,13 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 assert s["credential"] == "ok", f"credential is {s['credential']!r}, not ok"
 assert s["version"], "no version in /v1/status"
-assert s["last_verified_backup"], "no verified backup timestamp in /v1/status"
-assert s["last_reconciliation"], "no reconciliation timestamp in /v1/status"
+# The first backup verifies five minutes after a start (§13.3) and the
+# startup reconciliation takes a moment, so null there is normal on a
+# freshly restarted service; the operator's alert threshold is 13 h.
+if not s["last_verified_backup"]:
+    print("warning: no verified backup yet (first cycle is 5 min after a start)", file=sys.stderr)
+if not s["last_reconciliation"]:
+    print("warning: no reconciliation run yet (startup run in progress)", file=sys.stderr)
 EOF
 note "service up: version $(json_field version), credential ok, last reconciliation $(json_field last_reconciliation), backup verified $(json_field last_verified_backup)"
 

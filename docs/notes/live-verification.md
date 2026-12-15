@@ -74,9 +74,35 @@ the charge that counts is on the header, not in the body (§14.1).
 
 The proxy is the only holder of the credential, so provider history is
 observed through the service's own reconciliation (startup, every 6 h,
-after restart). The paid call was made at 01:21:46Z. The restart planned
-next is what runs a startup reconciliation over it; the result is
-recorded below, in the restart section.
+after restart). The paid call was made at 01:21:46Z; the first
+reconciliation that read the window containing it ran at 02:08:52Z, 47
+minutes later, as the startup run of the 0.1.1 restart:
+
+```
+reconciliation: corrected 0, recovered 0, external 0, not found 0, unreadable 0
+```
+
+Read against the ledger:
+
+- `corrected 0` — every provider call that matched a ledger row agreed
+  with it. A settled row whose cost differed from the provider's would
+  have been corrected and counted; none was.
+- `external 0` — no provider call outside the proxy appeared since the
+  first startup run (00:49Z), so the provider's December history is
+  exactly the 891 outside calls the ledger already holds at $7.990280,
+  plus the one proxy call. The account total was $7.992280 before and
+  after the run: **the ledger total equals provider history** for the
+  month, which is §10.3's oracle condition.
+- `unreadable 0` — no incomplete entries in the 35-day window.
+
+The honest bound on R2's lateness: from outside the credential, a
+settled row that the provider has not listed yet is indistinguishable
+from one listed at an equal cost — both correct nothing. What is
+observable is agreement: within 47 minutes of the paid call, provider
+history contained nothing that disagreed with the ledger, and the
+`not found` / correction paths that R2's overstating concern relies on
+never fired. Lateness beyond the first reconciliation would surface
+later as a correction, on the 6-hour cycle.
 
 ## 6. Agent read of the credential path is refused
 
@@ -112,20 +138,45 @@ ordinary start; restore is only for a missing or corrupt database.
 Regression test:
 `a_restart_with_database_and_snapshot_starts_normally`.
 
-The restart on 0.1.1: *(recorded below once complete)*.
+The restart on 0.1.1 (GitOps commit `fb48f2baf`, pod
+`dataforseo-proxy-65c7f56fcf-c6pnf`, ready 02:08:40Z): started
+immediately, no restore attempt, no error. The same live request after
+the restart:
+
+| Header | Value |
+|---|---|
+| `X-DFS-Cache` | `hit` |
+| `X-DFS-Called-At` | `2026-12-15T01:21:46.511661247Z` — the original buy |
+| `X-DFS-Charge-USD` | `0.000000` |
+| `X-DFS-Stored` | `true` |
+
+The body is byte-identical to the one bought before the restart. The
+ledger after the startup reconciliation: account `$7.992280`
+(`external` $7.990280 + `live-verification` $0.002000), unchanged. The
+startup reconciliation line is the one quoted in §5.
 
 ## 8. Acceptance runs of `scripts/smoke-live.sh`
 
-`scripts/smoke-live.sh https://dataforseo-proxy.ardenone.com`:
+`scripts/smoke-live.sh https://dataforseo-proxy.ardenone.com`, in order:
 
-| When | First call | Paid requests | Result |
+| When (2026-12-15 UTC) | Live call | Paid requests | Result |
 |---|---|---|---|
-| 01:21:39Z | live `miss`, charge $0.002000 | 1 (the bead's only paid call) | script bug at the ledger check (captured the hit's charge instead of the miss's) — fixed |
-| 01:23Z | live `hit`, $0.000000 | 0 | **ok, exit 0** — ledger unchanged at 7992280 uusd |
-| post-restart | *(recorded below)* | | |
+| 01:21:39Z | `miss`, charge $0.002000 | 1 (the bead's only paid call) | script bug at the ledger check (captured the hit's charge instead of the miss's) — fixed |
+| 01:23Z | `hit`, $0.000000 | 0 | **ok, exit 0** — ledger unchanged at 7992280 uusd |
+| 02:15Z (after the restart on 0.1.1) | `hit`, $0.000000 | 0 | **ok, exit 0** |
+| 02:16Z (immediately after) | `hit`, $0.000000 | 0 | **ok, exit 0** |
 
-The third and fourth runs, after the restart on 0.1.1, double as the
-stored-answers-survive proof.
+The last two runs pass back to back — the acceptance — and answer every
+request from storage: sandbox and live pairs each report `hit` with
+byte-identical bodies, $0.000000 charges, and an unchanged ledger at
+7992280 uusd. The service reported version 0.1.1, credential ok,
+reconciliation 02:08:52Z and verified backup 02:13:52Z on both runs.
+
+The first post-restart backup: `snapshot-20261215T021321Z.db.gz`, 58327
+bytes, upload at 02:13:21Z, verified (downloaded, opened, row counts
+compared) stamping `last_verified_backup: 02:13:52Z` — five minutes
+after the start, per §13.3. The first cycle of the previous deployment
+(00:53:51Z, 40293 bytes) is recorded above.
 
 ## Defects found and fixed during this verification
 
