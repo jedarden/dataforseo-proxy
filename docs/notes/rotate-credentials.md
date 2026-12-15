@@ -31,8 +31,9 @@ only when that bead says the infrastructure is ready.
 | The deployed service | `https://dataforseo-proxy.ardenone.com` (tailnet only) |
 | Health and status | `GET /health`, `GET /v1/status` |
 
-Agents cannot read that path — the store denies them on purpose. You are
-the one with a login that can write it.
+Agents cannot read that path — the store denies their read identity on
+purpose. The write-only provisioning identity can still write it, which is
+what step 2 uses; it cannot read anything back.
 
 ## Steps
 
