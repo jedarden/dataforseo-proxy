@@ -24,7 +24,7 @@ metadata:
   name: dataforseo-proxy
   labels:
     app.kubernetes.io/name: dataforseo-proxy
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
 spec:
   replicas: 1
   strategy:
@@ -51,7 +51,7 @@ spec:
         - name: dataforseo-proxy
           # REPLACE_ME-REGISTRY — the operator's registry path to the
           # published image; the tag is the VERSION the binary reports.
-          image: REPLACE_ME-REGISTRY/ronaldraygun/dataforseo-proxy:0.1.0
+          image: REPLACE_ME-REGISTRY/ronaldraygun/dataforseo-proxy:0.1.1
           imagePullPolicy: IfNotPresent
           # Exec form, no shell (constraints.md: no shell in production).
           # To run on a TOML file instead of the built-in defaults, mount a
