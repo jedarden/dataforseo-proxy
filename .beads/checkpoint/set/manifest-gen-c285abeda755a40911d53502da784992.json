@@ -7,11 +7,11 @@
     "shard_split": 98304,
     "shard_target": 32768
   },
-  "created_at": "2026-12-15T04:04:46.977902986Z",
-  "event_count": 194,
+  "created_at": "2026-12-15T04:08:25.879494059Z",
+  "event_count": 197,
   "format": "checkpoint-set-v2",
   "issue_count": 18,
-  "max_local_ingestion_sequence": 194,
+  "max_local_ingestion_sequence": 197,
   "profile": "native-v1",
   "receipt_count": 0,
   "redaction_record_count": 0,
@@ -41,13 +41,13 @@
   ],
   "shards": [
     {
-      "byte_length": 896,
+      "byte_length": 1343,
       "class": "issue",
       "has_oversize_records": false,
-      "path": "set/shard/ea3e229614045aa7f2240cf44e26ac4fad996d4a6550f224b3f9e47420bda4db.jsonl",
+      "path": "set/shard/08c4706260f13b1e1f6d23568924e5d8952c8a27d270d3b562c784c54dd46df0.jsonl",
       "prefix": "dfsp-1",
       "record_count": 1,
-      "sha256": "ea3e229614045aa7f2240cf44e26ac4fad996d4a6550f224b3f9e47420bda4db"
+      "sha256": "08c4706260f13b1e1f6d23568924e5d8952c8a27d270d3b562c784c54dd46df0"
     },
     {
       "byte_length": 15624,
@@ -140,11 +140,11 @@
       "sha256": "71724883aaeca9e62026bed238a3abb4ed1272cb034acd8905bf70df988b8d9e"
     }
   ],
-  "snapshot_sequence": 194,
+  "snapshot_sequence": 197,
   "store_uuid": "c92bc95d-da2c-d1f5-868c-703ce16912b8",
   "tail": {
-    "byte_length": 39053,
-    "event_count": 64,
+    "byte_length": 40925,
+    "event_count": 67,
     "has_oversize_records": false,
     "origin_range": {
       "first": [
@@ -153,15 +153,15 @@
       ],
       "last": [
         "c92bc95d-da2c-d1f5-868c-703ce16912b8",
-        194
+        197
       ]
     },
-    "path": "set/seg/6a7784f1ed6b0c6c7c2b59e0cfcb107af3b84480842a76b8fbc824aca2befea2.jsonl",
+    "path": "set/seg/b42af56ada1d769c617344b3dbb44d8da6aa4cf1461353e3abf1e92763ef14eb.jsonl",
     "sequence_range": [
       131,
-      194
+      197
     ],
-    "sha256": "6a7784f1ed6b0c6c7c2b59e0cfcb107af3b84480842a76b8fbc824aca2befea2"
+    "sha256": "b42af56ada1d769c617344b3dbb44d8da6aa4cf1461353e3abf1e92763ef14eb"
   },
-  "total_record_count": 232
+  "total_record_count": 235
 }

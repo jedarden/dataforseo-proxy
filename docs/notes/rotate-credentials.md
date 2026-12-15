@@ -14,11 +14,11 @@ only when that bead says the infrastructure is ready.
 
 - The live verification (`docs/notes/live-verification.md`) is recorded and
   the rotating bead is marked ready.
-- You have a browser for two logins: the DataForSEO dashboard and an
-  OpenBao OIDC session through Authentik (role `platform-admins`).
+- A browser for the DataForSEO dashboard, and a terminal on the coding
+  host (or the OpenBao web UI, OIDC role `platform-admins`).
 - Decide the new password now, e.g. from a password generator, and keep it
   in your clipboard only. You will paste it twice: once into the DataForSEO
-  dashboard, once at the silent `read -rs` prompt in step 3. **Never put the value
+  dashboard, once at the silent prompt in step 2. **Never put the value
   in a command line, a file on disk, a chat message or a note** — commands
   land in shell history and transcripts; that silent prompt (or the web UI
   form) is the only place the value should be typed.
@@ -43,52 +43,34 @@ stops working at DataForSEO the moment you save** — not when the proxy
 learns the new one. Expect the window in step 4's table: paid calls fail
 for a few minutes, stored answers do not.
 
-### 2. Log in to OpenBao from the coding host
+### 2. Store the new password (one command, no login)
 
-Run this in your own terminal on the coding host, never through an agent
-session (an agent's `!` shell lands in its transcript). The CLI reaches
-openbao-v2 through the loopback relay the agents also use, and the OIDC
-login returns to `localhost:8250` on the host running `bao`, so forward that
-port from the machine whose browser you use:
+On the coding host, in your own terminal (never through an agent session:
+an agent's `!` shell lands in its transcript), using the write-only
+provisioning identity. It can write this path but cannot read it, and needs
+no OIDC login. It cannot patch one field, so it writes both; you type the
+login and the new password at silent prompts:
 
 ```console
-workstation$ ssh -L 8250:localhost:8250 codinghome
-$ export BAO_ADDR=http://127.0.0.1:18200
-$ export BAO_TOKEN=$(bao login -no-store -token-only -method=oidc role=platform-admins)
+$ read -rsp 'login: ' L; echo; read -rsp 'new password: ' P; echo; \
+  L="$L" P="$P" jq -n '{api_login: env.L, api_password: env.P}' \
+  | bao-as openbao-v2-provision bao kv put -cas=1 \
+      secret/ardenone-cluster/dataforseo-proxy/api-credentials - ; unset L P
 ```
 
-`bao login` prints an Authentik URL; open it in that browser. `-no-store`
-keeps the token out of `~/.vault-token`, which must not exist on the shared
-host (the CLI applies it to every instance and it outlives the session).
-
-The mount requires compare-and-swap. Read the current version, `N`:
+`-cas=1` is the version being replaced. If the write is refused for a
+version mismatch, read the current one and use it:
 
 ```console
-$ bao kv metadata get -format=json \
+$ bao-as openbao-v2-provision bao kv metadata get -format=json \
     secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
 ```
 
-### 3. Write the new password
+### 3. Verify by property, not by value
 
-`read -rs` takes the value without echoing it, and `api_password=-` makes
-`bao` read it from the pipe, so it never appears in a command line or
-history. `kv patch` changes that one field and keeps `api_login`:
-
-```console
-$ read -rs P && printf %s "$P" | bao kv patch -cas=N \
-    secret/ardenone-cluster/dataforseo-proxy/api-credentials api_password=- ; unset P
-```
-
-Verify by property, not by value — the version is now `N+1`:
-
-```console
-$ bao kv metadata get -format=json \
-    secret/ardenone-cluster/dataforseo-proxy/api-credentials | jq .data.current_version
-$ bao token revoke -self; unset BAO_TOKEN
-```
-
-Without a terminal: the web UI at `https://openbao.ardenone.com/ui/` (OIDC,
-role `platform-admins`) → `secret/` → `ardenone-cluster/dataforseo-proxy/api-credentials`
+The same metadata command now prints one more than before. Without the coding
+host: the web UI at `https://openbao.ardenone.com/ui/` (OIDC, role
+`platform-admins`) → `secret/` → `ardenone-cluster/dataforseo-proxy/api-credentials`
 → **Create new version**, replace only `api_password`, save.
 
 ### 4. Watch it propagate (about 10 minutes, hands off)
@@ -117,12 +99,12 @@ that is the point of the rotation; move those callers to the proxy (Phase
 ## Undo
 
 - **Typo or wrong value:** `/v1/status` keeps saying `credential:
-  "rejected"` after 10 minutes. Repeat steps 2 and 3 with the corrected value (new
+  "rejected"` after 10 minutes. Repeat step 2 with the corrected value (new
   `-cas=` from the metadata command). The proxy picks it up the same way,
   no restart.
 - **Go back to the old password:** the old password is already dead at
   DataForSEO; "back" means changing it again in the dashboard (set it to a
-  value you know) and writing that value the same way in step 3.
+  value you know) and writing that value the same way in step 2.
 - **Rolled out a broken credential and want the previous stored version:**
   every write to the path keeps history (`max_versions`), so an operator
   can `bao kv rollback` the path. Do this only to recover from a bad write;
